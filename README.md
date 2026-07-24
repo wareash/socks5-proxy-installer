@@ -2,6 +2,8 @@
 
 基于 [microsocks](https://github.com/rofl0r/microsocks) 的一键 SOCKS5 代理部署脚本。
 
+> **项目状态：持续维护。** 适用于 Debian / Ubuntu 服务器的轻量代理部署；脚本需要 root 权限并会修改 systemd 与防火墙配置。
+
 ## 功能
 
 - 自动安装编译依赖并编译 microsocks
@@ -27,6 +29,12 @@ sudo bash install-socks5-proxy.sh
 - Debian / Ubuntu 系统
 - root 权限
 - 云服务器需在安全组中放行脚本生成的 TCP 端口
+
+## 安全建议
+
+- 生产环境优先在云安全组中限制允许访问的源 IP，不要只依赖用户名和密码。
+- 部署后妥善保存 `credentials.env`，不要提交连接信息或真实凭据到 Git 仓库。
+- 使用 `curl | bash` 前建议先下载并审查脚本；凭据疑似泄露时应重新部署或手动轮换。
 
 ## 服务管理
 
