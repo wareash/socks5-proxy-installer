@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO_NAME="${1:-socks5-proxy-installer}"
-REPO_DESC="One-click SOCKS5 proxy installer based on microsocks"
+REPO_DESC="One-click authenticated SOCKS5 and HTTP CONNECT proxy installer"
 
 cd "$(dirname "$0")"
 

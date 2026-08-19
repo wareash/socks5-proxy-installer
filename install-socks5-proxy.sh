@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# SOCKS5 代理一键部署脚本 (microsocks)
+# SOCKS5 + HTTP 代理一键部署脚本 (microsocks + tinyproxy)
 # 用法: sudo bash install-socks5-proxy.sh
 #
 # 兼容: Debian 10+, Ubuntu 18.04+
@@ -22,12 +22,14 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
 fi
 
 CREDS_FILE="/etc/microsocks/credentials.env"
+TINYPROXY_CONFIG="/etc/microsocks/tinyproxy.conf"
 INFO_FILE="${HOME}/socks5-proxy-info.txt"
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && -d "/home/${SUDO_USER}" ]]; then
   INFO_FILE="/home/${SUDO_USER}/socks5-proxy-info.txt"
 fi
 BUILD_DIR="/tmp/microsocks-build-$$"
 MICROSOCKS_REPO="https://github.com/rofl0r/microsocks.git"
+TINYPROXY_WAS_INSTALLED=false
 
 cleanup_build() {
   rm -rf "${BUILD_DIR}"
@@ -42,10 +44,12 @@ get_public_ip() {
 }
 
 pick_free_port() {
+  local excluded_port="${1:-}"
   local port
   for _ in $(seq 1 50); do
     port=$(shuf -i 20000-65000 -n 1)
-    if ! ss -tln | awk '{print $4}' | grep -q ":${port}$"; then
+    if [[ "${port}" != "${excluded_port}" ]] \
+       && ! ss -tln | awk '{print $4}' | grep -q ":${port}$"; then
       echo "${port}"
       return
     fi
@@ -207,6 +211,19 @@ install_build_deps() {
     err "curl/wget 均不可用。请手动安装后重试。"
   fi
 
+  log "安装 HTTP 代理..."
+  if pkg_installed tinyproxy; then
+    TINYPROXY_WAS_INSTALLED=true
+  fi
+  if ! ensure_pkg tinyproxy || ! command -v tinyproxy &>/dev/null; then
+    err "tinyproxy 安装失败。请手动执行: apt-get install -y tinyproxy"
+  fi
+  if [[ "${TINYPROXY_WAS_INSTALLED}" == "false" ]]; then
+    # 软件包可能自动启动默认实例；本脚本只保留自己的独立配置实例。
+    systemctl disable --now tinyproxy.service 2>/dev/null || true
+  fi
+  log "tinyproxy 已就绪"
+
   # 编译工具
   if compiler_ready; then
     log "编译工具已就绪"
@@ -359,34 +376,38 @@ open_firewall_port() {
 # 主流程
 # ---------------------------------------------------------------------------
 
-if systemctl is-active --quiet microsocks.service 2>/dev/null; then
-  warn "检测到已有 microsocks 服务，将重新部署并生成新凭据"
-  systemctl stop microsocks.service 2>/dev/null || true
+if systemctl is-active --quiet microsocks.service 2>/dev/null \
+   || systemctl is-active --quiet tinyproxy-http.service 2>/dev/null; then
+  warn "检测到已有代理服务，将重新部署并生成新凭据"
+  systemctl stop microsocks.service tinyproxy-http.service 2>/dev/null || true
   pkill -9 microsocks 2>/dev/null || true
 fi
 
 install_build_deps
 get_microsocks
 
-# 验证 microsocks 可用
+# 验证代理程序可用
 if [[ ! -x "${MICROSOCKS_BIN}" ]]; then
   err "microsocks 安装失败"
 fi
+TINYPROXY_BIN=$(command -v tinyproxy)
 
-PORT=$(pick_free_port)
+SOCKS_PORT=$(pick_free_port)
+HTTP_PORT=$(pick_free_port "${SOCKS_PORT}")
 USER=$(openssl rand -hex 8)
 PASS=$(openssl rand -hex 12)
 
-log "生成随机凭据 (端口 ${PORT})..."
+log "生成随机凭据 (SOCKS5 ${SOCKS_PORT}, HTTP ${HTTP_PORT})..."
 mkdir -p /etc/microsocks
 cat > "${CREDS_FILE}" <<EOF
-SOCKS_PORT=${PORT}
+SOCKS_PORT=${SOCKS_PORT}
+HTTP_PORT=${HTTP_PORT}
 SOCKS_USER=${USER}
 SOCKS_PASS=${PASS}
 EOF
 chmod 600 "${CREDS_FILE}"
 
-log "写入启动脚本与 systemd 服务..."
+log "写入 SOCKS5 启动脚本与 systemd 服务..."
 cat > /usr/local/bin/microsocks-start.sh <<'SCRIPT'
 #!/bin/bash
 set -euo pipefail
@@ -410,37 +431,81 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT
 
-open_firewall_port "${PORT}"
+log "写入 HTTP 代理配置与 systemd 服务..."
+cat > "${TINYPROXY_CONFIG}" <<EOF
+User tinyproxy
+Group tinyproxy
+Port ${HTTP_PORT}
+Listen 0.0.0.0
+Timeout 600
+Syslog On
+LogLevel Info
+MaxClients 100
+BasicAuth ${USER} ${PASS}
+ConnectPort 443
+ConnectPort 563
+EOF
+chmod 600 "${TINYPROXY_CONFIG}"
 
-log "启动服务..."
+cat > /etc/systemd/system/tinyproxy-http.service <<EOF
+[Unit]
+Description=Authenticated HTTP CONNECT proxy (tinyproxy)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${TINYPROXY_BIN} -d -c ${TINYPROXY_CONFIG}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+open_firewall_port "${SOCKS_PORT}"
+open_firewall_port "${HTTP_PORT}"
+
+log "启动 SOCKS5 与 HTTP 代理服务..."
 systemctl daemon-reload
-systemctl enable microsocks.service
-systemctl restart microsocks.service
+systemctl enable microsocks.service tinyproxy-http.service
+systemctl restart microsocks.service tinyproxy-http.service
 sleep 1
 
 if ! systemctl is-active --quiet microsocks.service; then
   systemctl status microsocks.service --no-pager || true
   err "microsocks 服务启动失败"
 fi
+if ! systemctl is-active --quiet tinyproxy-http.service; then
+  systemctl status tinyproxy-http.service --no-pager || true
+  err "tinyproxy HTTP 服务启动失败"
+fi
 
 PUBLIC_IP=$(get_public_ip)
-PROXY_URL="socks5://${USER}:${PASS}@${PUBLIC_IP}:${PORT}"
+SOCKS_URL="socks5://${USER}:${PASS}@${PUBLIC_IP}:${SOCKS_PORT}"
+HTTP_URL="http://${USER}:${PASS}@${PUBLIC_IP}:${HTTP_PORT}"
 
 cat > "${INFO_FILE}" <<EOF
-SOCKS5 代理连接信息
-====================
-服务器: ${PUBLIC_IP}
-端口:   ${PORT}
-用户名: ${USER}
-密码:   ${PASS}
+SOCKS5 + HTTP 代理连接信息
+=========================
+服务器:      ${PUBLIC_IP}
+SOCKS5 端口: ${SOCKS_PORT}
+HTTP 端口:   ${HTTP_PORT}
+用户名:      ${USER}
+密码:        ${PASS}
 
-连接 URL:
-${PROXY_URL}
+SOCKS5 URL:
+${SOCKS_URL}
+
+HTTP URL（支持 HTTPS CONNECT）:
+${HTTP_URL}
 
 服务管理:
   sudo systemctl status microsocks
+  sudo systemctl status tinyproxy-http
   sudo systemctl restart microsocks
+  sudo systemctl restart tinyproxy-http
   sudo systemctl stop microsocks
+  sudo systemctl stop tinyproxy-http
 
 凭据文件: ${CREDS_FILE}
 EOF
@@ -449,24 +514,35 @@ if [[ -n "${SUDO_USER:-}" ]]; then
   chown "${SUDO_USER}:${SUDO_USER}" "${INFO_FILE}" 2>/dev/null || true
 fi
 
-log "测试代理连接..."
-if curl -s --max-time 10 -x "${PROXY_URL}" https://httpbin.org/ip &>/dev/null; then
-  log "代理测试通过"
+log "测试 SOCKS5 代理连接..."
+if curl -s --max-time 10 -x "${SOCKS_URL}" https://httpbin.org/ip &>/dev/null; then
+  log "SOCKS5 代理测试通过"
 else
-  warn "本地代理测试未通过，请检查云安全组是否放行 TCP ${PORT}"
+  warn "SOCKS5 代理测试未通过，请检查云安全组是否放行 TCP ${SOCKS_PORT}"
+fi
+
+log "测试 HTTP 代理连接（HTTPS CONNECT）..."
+if curl -s --max-time 10 -x "${HTTP_URL}" https://httpbin.org/ip &>/dev/null; then
+  log "HTTP 代理测试通过"
+else
+  warn "HTTP 代理测试未通过，请检查云安全组是否放行 TCP ${HTTP_PORT}"
 fi
 
 echo ""
 echo "============================================"
-echo -e "${GREEN}SOCKS5 代理部署完成${NC}"
+echo -e "${GREEN}SOCKS5 + HTTP 代理部署完成${NC}"
 echo "============================================"
-echo "服务器: ${PUBLIC_IP}"
-echo "端口:   ${PORT}"
-echo "用户名: ${USER}"
-echo "密码:   ${PASS}"
+echo "服务器:      ${PUBLIC_IP}"
+echo "SOCKS5 端口: ${SOCKS_PORT}"
+echo "HTTP 端口:   ${HTTP_PORT}"
+echo "用户名:      ${USER}"
+echo "密码:        ${PASS}"
 echo ""
-echo "连接 URL:"
-echo "  ${PROXY_URL}"
+echo "SOCKS5 URL:"
+echo "  ${SOCKS_URL}"
+echo ""
+echo "HTTP URL（支持 HTTPS CONNECT）:"
+echo "  ${HTTP_URL}"
 echo ""
 echo "信息已保存至: ${INFO_FILE}"
 echo "============================================"

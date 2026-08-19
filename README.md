@@ -1,14 +1,17 @@
-# SOCKS5 Proxy Installer
+# SOCKS5 + HTTP Proxy Installer
 
-基于 [microsocks](https://github.com/rofl0r/microsocks) 的一键 SOCKS5 代理部署脚本。
+基于 [microsocks](https://github.com/rofl0r/microsocks) 和 [tinyproxy](https://tinyproxy.github.io/) 的一键 SOCKS5 + HTTP 代理部署脚本。
 
 > **项目状态：持续维护。** 适用于 Debian / Ubuntu 服务器的轻量代理部署；脚本需要 root 权限并会修改 systemd 与防火墙配置。
+>
+> HTTP 入口支持普通 HTTP 请求和 HTTPS `CONNECT` 隧道。它使用 `http://` 代理 URL，不是客户端到代理服务器之间使用 TLS 的 `https://` 代理。
 
 ## 功能
 
-- 自动安装编译依赖并编译 microsocks
-- 随机生成端口、用户名和密码
-- 配置 systemd 服务，开机自启
+- 自动安装 tinyproxy，并编译或下载 microsocks
+- 同时部署 SOCKS5 与带 Basic Auth 的 HTTP 代理
+- 为两种协议随机生成独立端口，共用随机用户名和密码
+- 配置独立的 systemd 服务，开机自启
 - 自动配置 iptables / ufw 防火墙规则
 - 部署完成后输出连接信息并保存到本地文件
 
@@ -28,7 +31,7 @@ sudo bash install-socks5-proxy.sh
 
 - Debian / Ubuntu 系统
 - root 权限
-- 云服务器需在安全组中放行脚本生成的 TCP 端口
+- 云服务器需在安全组中放行脚本生成的两个 TCP 端口
 
 ## 安全建议
 
@@ -40,8 +43,11 @@ sudo bash install-socks5-proxy.sh
 
 ```bash
 sudo systemctl status microsocks
+sudo systemctl status tinyproxy-http
 sudo systemctl restart microsocks
+sudo systemctl restart tinyproxy-http
 sudo systemctl stop microsocks
+sudo systemctl stop tinyproxy-http
 ```
 
 ## 查看连接信息
@@ -56,39 +62,52 @@ sudo cat /etc/microsocks/credentials.env
 输出示例：
 
 ```
-服务器: 203.0.113.10
-端口:   38921
-用户名: a1b2c3d4e5f6g7h8
-密码:   x9y8z7w6v5u4t3s2r1q0p9o8
+服务器:      203.0.113.10
+SOCKS5 端口: 38921
+HTTP 端口:   41876
+用户名:      a1b2c3d4e5f6g7h8
+密码:        x9y8z7w6v5u4t3s2r1q0p9o8
 
-连接 URL:
+SOCKS5 URL:
 socks5://a1b2c3d4e5f6g7h8:x9y8z7w6v5u4t3s2r1q0p9o8@203.0.113.10:38921
+
+HTTP URL（支持 HTTPS CONNECT）:
+http://a1b2c3d4e5f6g7h8:x9y8z7w6v5u4t3s2r1q0p9o8@203.0.113.10:41876
 ```
 
 ---
 
 ## 配合 Sub2API 使用
 
-本脚本可与 [Sub2API](https://github.com/Wei-Shaw/sub2api) 的 **IP 管理** 功能配合，实现「一号一 IP」：Sub2API 网关部署在一台服务器，上游 AI 请求通过独立 VPS 上的 SOCKS5 代理出站，避免多账号共用同一出口 IP。
+本脚本可与 [Sub2API](https://github.com/Wei-Shaw/sub2api) 的 **IP 管理** 功能配合，实现「一号一 IP」：Sub2API 网关部署在一台服务器，上游 AI 请求通过独立 VPS 上的 SOCKS5 或 HTTP 代理出站，避免多账号共用同一出口 IP。
 
 ```
-客户端 → Sub2API 网关 → SOCKS5 代理（本脚本部署）→ OpenAI / Anthropic / Gemini
+客户端 → Sub2API 网关 → SOCKS5 / HTTP 代理（本脚本部署）→ OpenAI / Anthropic / Gemini
 ```
 
 > **注意**：Sub2API 的 IP 管理是**按账号绑定代理**，不是系统级 `HTTP_PROXY`。给某个上游账号选了代理后，该账号的请求才会从对应 IP 出去。
 
-### 第一步：在代理服务器部署 SOCKS5
+### 第一步：在代理服务器部署代理
 
 找一台与 Sub2API **不同地区 / 不同 IP** 的 VPS（例如美国节点），执行快速安装命令。
 
-部署完成后记录输出的 **连接 URL**（`socks5://用户名:密码@IP:端口`）。
+部署完成后记录任一 **连接 URL**：
 
-**必做**：在云厂商安全组中放行脚本生成的 **TCP 端口**（脚本会尝试配置 iptables/ufw，但安全组必须手动放行）。
+```
+socks5://用户名:密码@IP:SOCKS5端口
+http://用户名:密码@IP:HTTP端口
+```
+
+**必做**：在云厂商安全组中放行准备使用的 **TCP 端口**（脚本会尝试配置 iptables/ufw，但安全组必须手动放行）。
 
 验证代理可用（在任意能访问该 IP 的机器上）：
 
 ```bash
+# SOCKS5
 curl -x "socks5://用户名:密码@服务器IP:端口" https://httpbin.org/ip
+
+# HTTP 代理转发 HTTPS 网站
+curl -x "http://用户名:密码@服务器IP:端口" https://httpbin.org/ip
 ```
 
 返回的 IP 应是代理服务器公网 IP。
@@ -109,6 +128,7 @@ Sub2API 支持的协议：`http`、`https`、`socks5`、`socks5h`。
 
 ```
 socks5://用户名:密码@服务器IP:端口
+http://用户名:密码@服务器IP:端口
 ```
 
 3. 确认解析结果后，点击 **导入**
@@ -120,9 +140,9 @@ socks5://用户名:密码@服务器IP:端口
 | 字段 | 示例 |
 |------|------|
 | 名称 | `us-proxy-01` |
-| 协议 | `socks5` |
+| 协议 | `socks5` 或 `http` |
 | 主机 | `203.0.113.10` |
-| 端口 | `38921` |
+| 端口 | 对应协议输出的 `38921` 或 `41876` |
 | 用户名 | `a1b2c3d4e5f6g7h8` |
 | 密码 | `x9y8z7w6v5u4t3s2r1q0p9o8` |
 
@@ -136,9 +156,9 @@ socks5://用户名:密码@服务器IP:端口
   "proxies": [
     {
       "name": "us-proxy-01",
-      "protocol": "socks5",
+      "protocol": "http",
       "host": "203.0.113.10",
-      "port": 38921,
+      "port": 41876,
       "username": "a1b2c3d4e5f6g7h8",
       "password": "x9y8z7w6v5u4t3s2r1q0p9o8",
       "status": "active"
@@ -183,7 +203,7 @@ socks5://用户名:密码@服务器IP:端口
 ```bash
 # === 在美国 VPS 上 ===
 curl -fsSL https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main/install-socks5-proxy.sh | sudo bash
-# 记下输出的 socks5://... URL，并在云安全组放行对应 TCP 端口
+# 记下输出的 socks5://... 或 http://... URL，并在云安全组放行对应 TCP 端口
 
 # === Sub2API 管理后台 ===
 # IP 管理 → 添加代理 → 批量添加 → 粘贴 URL → 导入
@@ -200,6 +220,10 @@ curl -fsSL https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main
 **用 `socks5` 还是 `socks5h`？**
 
 粘贴 `socks5://...` 即可；Sub2API 内部会将 `socks5` 升级为 `socks5h`，DNS 也走代理，避免 DNS 泄漏。
+
+**HTTP 代理能访问 HTTPS 网站吗？**
+
+可以。tinyproxy 使用标准 `CONNECT` 隧道转发 HTTPS 流量，代理地址仍填写 `http://用户名:密码@IP:端口`。本项目没有提供客户端到代理服务器之间使用 TLS 的 `https://` 入口。
 
 **重新运行安装脚本会怎样？**
 
