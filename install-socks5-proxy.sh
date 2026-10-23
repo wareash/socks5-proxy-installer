@@ -4,7 +4,9 @@
 # 用法: sudo bash install-socks5-proxy.sh
 #
 # 兼容: Debian 10+, Ubuntu 18.04+
-# 处理: held broken packages, 缺少编译工具等各种异常环境
+# 优先使用发行版签名包。没有 microsocks 包时从上游源码编译。
+# 不解除 apt hold，不使用 dpkg --force-depends，不下载未校验的预编译二进制。
+# 防火墙只追加代理自己的规则，不修改 FORWARD、NAT 或已有 OpenVPN 链。
 #
 set -euo pipefail
 
@@ -23,6 +25,7 @@ fi
 
 CREDS_FILE="/etc/microsocks/credentials.env"
 TINYPROXY_CONFIG="/etc/microsocks/tinyproxy.conf"
+EGRESS_SCRIPT="/etc/iptables/add-proxy-egress.sh"
 INFO_FILE="${HOME}/socks5-proxy-info.txt"
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && -d "/home/${SUDO_USER}" ]]; then
   INFO_FILE="/home/${SUDO_USER}/socks5-proxy-info.txt"
@@ -30,17 +33,50 @@ fi
 BUILD_DIR="/tmp/microsocks-build-$$"
 MICROSOCKS_REPO="https://github.com/rofl0r/microsocks.git"
 TINYPROXY_WAS_INSTALLED=false
+MICROSOCKS_BIN=""
 
 cleanup_build() {
   rm -rf "${BUILD_DIR}"
 }
 trap cleanup_build EXIT
 
+pkg_installed() {
+  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
+}
+
+apt_install() {
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
+}
+
+valid_ipv4() {
+  [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+valid_cidr() {
+  [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]
+}
+
+default_ipv4() {
+  local ip
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null \
+    | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+  valid_ipv4 "${ip}" || return 1
+  printf '%s\n' "${ip}"
+}
+
 get_public_ip() {
-  curl -s --max-time 5 ifconfig.me 2>/dev/null \
-    || curl -s --max-time 5 icanhazip.com 2>/dev/null \
-    || hostname -I 2>/dev/null | awk '{print $1}' \
-    || echo "127.0.0.1"
+  local ip
+  ip=$(curl -4 -fsS --max-time 5 ifconfig.me 2>/dev/null || true)
+  if valid_ipv4 "${ip}"; then
+    printf '%s\n' "${ip}"
+    return 0
+  fi
+  ip=$(curl -4 -fsS --max-time 5 icanhazip.com 2>/dev/null || true)
+  if valid_ipv4 "${ip}"; then
+    printf '%s\n' "${ip}"
+    return 0
+  fi
+  default_ipv4 || echo "127.0.0.1"
 }
 
 pick_free_port() {
@@ -51,118 +87,23 @@ pick_free_port() {
     if [[ "${port}" != "${excluded_port}" ]] \
        && ! ss -tln | awk '{print $4}' | grep -q ":${port}$"; then
       echo "${port}"
-      return
+      return 0
     fi
   done
   err "无法找到可用端口"
 }
 
-# ---------------------------------------------------------------------------
-# 依赖安装 - 多层策略
-# ---------------------------------------------------------------------------
-
-pkg_installed() {
-  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
-}
-
-# 策略 1: 正常 apt-get install
-try_apt_install() {
-  local pkg="$1"
-  pkg_installed "${pkg}" && return 0
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    --no-install-recommends "${pkg}" 2>/dev/null && return 0
-  return 1
-}
-
-# 策略 2: 下载 .deb 后用 dpkg 强制安装（绕过 apt 依赖解析器）
-try_dpkg_force_install() {
-  local pkg="$1"
-  pkg_installed "${pkg}" && return 0
-
-  local tmp_dir="/tmp/dpkg-force-$$"
-  mkdir -p "${tmp_dir}"
-
-  if apt-get download "${pkg}" -o Dir::Cache::Archives="${tmp_dir}" 2>/dev/null; then
-    local deb_file
-    deb_file=$(find "${tmp_dir}" -name "${pkg}*.deb" 2>/dev/null | head -1)
-    if [[ -z "${deb_file}" ]]; then
-      deb_file=$(ls /tmp/dpkg-force-$$/${pkg}*.deb 2>/dev/null | head -1)
-    fi
-    if [[ -z "${deb_file}" ]]; then
-      deb_file=$(ls ./${pkg}*.deb 2>/dev/null | head -1)
-    fi
-    if [[ -n "${deb_file}" ]]; then
-      dpkg --force-depends --force-confdef -i "${deb_file}" 2>/dev/null && {
-        rm -rf "${tmp_dir}" ./${pkg}*.deb
-        return 0
-      }
-    fi
+ensure_user() {
+  local user="$1"
+  if id "${user}" >/dev/null 2>&1; then
+    return 0
   fi
-
-  # apt-get download 有时会把文件放在当前目录
-  local deb_file
-  deb_file=$(ls ./${pkg}*.deb 2>/dev/null | head -1)
-  if [[ -n "${deb_file}" ]]; then
-    dpkg --force-depends --force-confdef -i "${deb_file}" 2>/dev/null && {
-      rm -f ./${pkg}*.deb
-      rm -rf "${tmp_dir}"
-      return 0
-    }
-  fi
-
-  rm -rf "${tmp_dir}"
-  return 1
-}
-
-# 策略 3: 从 snapshot.debian.org 直接下载 .deb（完全不依赖本地 apt）
-try_direct_download_install() {
-  local pkg="$1"
-  pkg_installed "${pkg}" && return 0
-
-  local arch
-  arch=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
-
-  # 使用 apt-cache 查找下载 URL
-  local url
-  url=$(apt-cache show "${pkg}" 2>/dev/null | grep -m1 "^Filename:" | awk '{print $2}')
-
-  if [[ -n "${url}" ]]; then
-    # 从 sources.list 中提取 mirror
-    local mirror
-    mirror=$(grep -m1 "^deb http" /etc/apt/sources.list 2>/dev/null | awk '{print $2}' || echo "")
-
-    if [[ -n "${mirror}" ]]; then
-      local full_url="${mirror}/${url}"
-      local deb_file="/tmp/${pkg}_direct_$$.deb"
-
-      if curl -fsSL -o "${deb_file}" "${full_url}" 2>/dev/null \
-         || wget -q -O "${deb_file}" "${full_url}" 2>/dev/null; then
-        dpkg --force-depends --force-confdef -i "${deb_file}" 2>/dev/null && {
-          rm -f "${deb_file}"
-          return 0
-        }
-      fi
-      rm -f "${deb_file}"
-    fi
-  fi
-
-  return 1
-}
-
-# 组合策略: 依次尝试所有方法安装一个包
-ensure_pkg() {
-  local pkg="$1"
-  pkg_installed "${pkg}" && return 0
-  try_apt_install "${pkg}" && return 0
-  try_dpkg_force_install "${pkg}" && return 0
-  try_direct_download_install "${pkg}" && return 0
-  return 1
+  useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "${user}"
 }
 
 compiler_ready() {
-  command -v gcc &>/dev/null || return 1
-  command -v make &>/dev/null || return 1
-
+  command -v gcc >/dev/null 2>&1 || return 1
+  command -v make >/dev/null 2>&1 || return 1
   local probe="/tmp/microsocks-probe-$$"
   if printf '#include <unistd.h>\nint main(void){return 0;}\n' | gcc -x c - -o "${probe}" 2>/dev/null; then
     rm -f "${probe}"
@@ -172,221 +113,323 @@ compiler_ready() {
   return 1
 }
 
-install_build_deps() {
+install_packages() {
   export DEBIAN_FRONTEND=noninteractive
 
-  log "修复 dpkg 状态..."
-  dpkg --configure -a 2>/dev/null || true
-
-  log "解除 held 包..."
-  local held_pkgs
-  held_pkgs=$(apt-mark showhold 2>/dev/null || true)
-  if [[ -n "${held_pkgs}" ]]; then
-    echo "${held_pkgs}" | xargs apt-mark unhold 2>/dev/null || true
-    log "已解除: ${held_pkgs}"
-  fi
-
   log "更新软件包索引..."
-  apt-get update -qq 2>&1 | grep -v '^W:' || true
+  apt-get update -qq
 
-  log "修复 apt 依赖..."
-  apt-get --fix-broken install -y 2>/dev/null || true
-
-  # 基础工具
-  local basic_ok=true
-  for pkg in ca-certificates curl git openssl; do
-    if ! ensure_pkg "${pkg}"; then
-      # curl/git/openssl 可能已预装（通过 PATH 可用即可）
-      if ! command -v "${pkg}" &>/dev/null; then
-        warn "${pkg} 安装失败"
-        basic_ok=false
-      fi
-    fi
-  done
-
-  if ! command -v git &>/dev/null; then
-    err "git 不可用。请手动安装 git 后重试。"
-  fi
-  if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
-    err "curl/wget 均不可用。请手动安装后重试。"
-  fi
-
-  log "安装 HTTP 代理..."
-  if pkg_installed tinyproxy; then
+  log "安装基础工具..."
+  apt_install ca-certificates curl openssl iproute2
+  if ! pkg_installed tinyproxy; then
+    TINYPROXY_WAS_INSTALLED=false
+  else
     TINYPROXY_WAS_INSTALLED=true
   fi
-  if ! ensure_pkg tinyproxy || ! command -v tinyproxy &>/dev/null; then
+  apt_install tinyproxy
+  if ! command -v tinyproxy >/dev/null 2>&1; then
     err "tinyproxy 安装失败。请手动执行: apt-get install -y tinyproxy"
   fi
   if [[ "${TINYPROXY_WAS_INSTALLED}" == "false" ]]; then
-    # 软件包可能自动启动默认实例；本脚本只保留自己的独立配置实例。
-    systemctl disable --now tinyproxy.service 2>/dev/null || true
+    # 软件包会拉起一个只允许本机、且没有认证的默认实例。正式服务用独立 unit。
+    systemctl disable --now tinyproxy.service >/dev/null 2>&1 || true
   fi
-  log "tinyproxy 已就绪"
 
-  # 编译工具
-  if compiler_ready; then
-    log "编译工具已就绪"
+  if apt-cache show microsocks >/dev/null 2>&1; then
+    log "安装发行版 microsocks..."
+    apt_install microsocks
+  fi
+
+  if command -v microsocks >/dev/null 2>&1; then
+    MICROSOCKS_BIN=$(command -v microsocks)
+    log "microsocks 已就绪: ${MICROSOCKS_BIN}"
     return 0
   fi
 
-  log "安装编译工具..."
-
-  # 尝试 build-essential（一步到位）
-  if ensure_pkg build-essential && compiler_ready; then
-    log "已安装 build-essential"
-    return 0
+  log "发行版没有 microsocks，准备从上游源码编译..."
+  apt_install git build-essential
+  if ! compiler_ready; then
+    err "编译器不可用。请手动执行: apt-get install -y build-essential git"
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    err "git 不可用。请手动安装 git 后重试。"
   fi
 
-  # 分步安装
-  log "逐步安装编译依赖..."
-  ensure_pkg make || true
-  if ! command -v make &>/dev/null; then
-    err "make 安装失败，请手动执行: dpkg --configure -a && apt-get install -y make"
+  log "编译 microsocks..."
+  rm -rf "${BUILD_DIR}"
+  git clone --depth 1 "${MICROSOCKS_REPO}" "${BUILD_DIR}"
+  make -C "${BUILD_DIR}"
+  if [[ ! -x "${BUILD_DIR}/microsocks" ]]; then
+    err "microsocks 编译失败"
   fi
+  install -m 755 "${BUILD_DIR}/microsocks" /usr/local/bin/microsocks
+  MICROSOCKS_BIN="/usr/local/bin/microsocks"
+  log "microsocks 编译安装完成"
+}
 
-  # libc6-dev 提供 C 头文件（unistd.h 等）
-  ensure_pkg libc6-dev || ensure_pkg libc-dev || true
+write_egress_script() {
+  local dns_ips="$1"
+  local local_cidrs="$2"
+  local ip cidr
 
-  # gcc: 尝试多个版本
-  local gcc_installed=false
-  for candidate in gcc-10 gcc-12 gcc-11 gcc-9 gcc-8 gcc; do
-    if ensure_pkg "${candidate}"; then
-      gcc_installed=true
-      # 确保 /usr/bin/gcc 存在
-      if ! command -v gcc &>/dev/null; then
-        local real_gcc
-        real_gcc=$(command -v "${candidate}" 2>/dev/null || find /usr/bin -name "${candidate}*" -type f 2>/dev/null | head -1)
-        if [[ -n "${real_gcc}" ]]; then
-          ln -sf "${real_gcc}" /usr/bin/gcc
-        fi
-      fi
-      break
-    fi
+  install -d -m 755 /etc/iptables
+  cat > "${EGRESS_SCRIPT}" <<'EOF'
+#!/bin/sh
+# 只限制 microsocks / tinyproxy 自己发出的连接。
+# 不修改 INPUT、FORWARD、NAT，也不碰 OpenVPN 链。
+set -eu
+
+if ! iptables -nL PROXY_EGRESS >/dev/null 2>&1; then
+  iptables -N PROXY_EGRESS
+else
+  iptables -F PROXY_EGRESS
+fi
+
+iptables -A PROXY_EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+EOF
+
+  for ip in ${dns_ips}; do
+    valid_ipv4 "${ip}" || continue
+    cat >> "${EGRESS_SCRIPT}" <<EOF
+iptables -A PROXY_EGRESS -p udp -d ${ip} --dport 53 -j ACCEPT
+iptables -A PROXY_EGRESS -p tcp -d ${ip} --dport 53 -j ACCEPT
+EOF
   done
 
-  if ! "${gcc_installed}"; then
-    err "无法安装 gcc。请手动执行: dpkg --configure -a && apt-get install -y gcc libc6-dev make"
-  fi
+  for cidr in \
+    0.0.0.0/8 \
+    10.0.0.0/8 \
+    100.64.0.0/10 \
+    127.0.0.0/8 \
+    169.254.0.0/16 \
+    172.16.0.0/12 \
+    192.168.0.0/16 \
+    192.0.2.0/24 \
+    198.51.100.0/24 \
+    203.0.113.0/24 \
+    224.0.0.0/4 \
+    240.0.0.0/4 \
+    ${local_cidrs}
+  do
+    valid_cidr "${cidr}" || continue
+    echo "iptables -A PROXY_EGRESS -d ${cidr} -j REJECT" >> "${EGRESS_SCRIPT}"
+  done
 
-  # linux-libc-dev 提供某些内核头文件
-  ensure_pkg linux-libc-dev 2>/dev/null || true
+  cat >> "${EGRESS_SCRIPT}" <<'EOF'
+iptables -A PROXY_EGRESS -j ACCEPT
 
-  # 最终验证
-  if compiler_ready; then
-    log "编译环境已就绪"
-    return 0
+for user in microsocks tinyproxy; do
+  if ! id "$user" >/dev/null 2>&1; then
+    echo "missing user $user" >&2
+    exit 1
   fi
-
-  # 最后一搏: 检查缺什么
-  if ! printf '#include <unistd.h>\nint main(void){return 0;}\n' | gcc -x c - -o /dev/null 2>/tmp/gcc-err-$$; then
-    local gcc_error
-    gcc_error=$(cat /tmp/gcc-err-$$ 2>/dev/null || echo "unknown")
-    rm -f /tmp/gcc-err-$$
-    err "编译器测试失败: ${gcc_error}\n请手动执行: apt-get install -y gcc libc6-dev make"
+  if ! iptables -C OUTPUT -m owner --uid-owner "$user" -j PROXY_EGRESS 2>/dev/null; then
+    iptables -A OUTPUT -m owner --uid-owner "$user" -j PROXY_EGRESS
   fi
+done
+EOF
+  chmod 755 "${EGRESS_SCRIPT}"
 }
 
-# ---------------------------------------------------------------------------
-# 获取 microsocks 二进制 - 编译 或 下载预编译
-# ---------------------------------------------------------------------------
-
-MICROSOCKS_BIN="/usr/local/bin/microsocks"
-
-get_microsocks() {
-  # 方案 1: 从源码编译
-  if compiler_ready; then
-    log "编译 microsocks..."
-    rm -rf "${BUILD_DIR}"
-    git clone --depth 1 "${MICROSOCKS_REPO}" "${BUILD_DIR}"
-    if make -C "${BUILD_DIR}" -s 2>/dev/null; then
-      install -m 755 "${BUILD_DIR}/microsocks" "${MICROSOCKS_BIN}"
-      log "microsocks 编译安装完成"
-      return 0
-    fi
-    warn "编译失败，尝试下载预编译二进制..."
-  fi
-
-  # 方案 2: 下载预编译静态二进制
-  download_prebuilt
-}
-
-download_prebuilt() {
-  local arch
-  arch=$(uname -m)
-  local binary_url=""
-
-  case "${arch}" in
-    x86_64|amd64)
-      binary_url="https://github.com/wareash/socks5-proxy-installer/releases/download/v1.0/microsocks-linux-amd64"
-      ;;
-    aarch64|arm64)
-      binary_url="https://github.com/wareash/socks5-proxy-installer/releases/download/v1.0/microsocks-linux-arm64"
-      ;;
-    *)
-      err "不支持的架构: ${arch}，且编译失败。请手动修复编译环境后重试。"
-      ;;
-  esac
-
-  log "下载预编译 microsocks (${arch})..."
-  if curl -fsSL -o "${MICROSOCKS_BIN}" "${binary_url}" 2>/dev/null \
-     || wget -q -O "${MICROSOCKS_BIN}" "${binary_url}" 2>/dev/null; then
-    chmod 755 "${MICROSOCKS_BIN}"
-    # 验证二进制可执行
-    if "${MICROSOCKS_BIN}" --help &>/dev/null || true; then
-      log "预编译 microsocks 下载完成"
-      return 0
-    fi
-  fi
-
-  err "无法下载预编译 microsocks，且编译环境不可用。\n请手动修复: dpkg --configure -a && apt-get install -y gcc libc6-dev make git"
-}
-
-# ---------------------------------------------------------------------------
-# 防火墙
-# ---------------------------------------------------------------------------
-
-open_firewall_port() {
+open_listen_port() {
   local port="$1"
-  if command -v iptables &>/dev/null; then
+  if command -v iptables >/dev/null 2>&1; then
     if ! iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null; then
-      iptables -I INPUT -p tcp --dport "${port}" -j ACCEPT
-      log "已添加 iptables 规则: TCP ${port}"
+      # 追加到末尾，避免插到 OpenVPN 规则前面改变既有匹配顺序。
+      iptables -A INPUT -p tcp --dport "${port}" -j ACCEPT
+      log "已追加 iptables INPUT 规则: TCP ${port}"
     else
-      log "iptables 规则已存在: TCP ${port}"
+      log "iptables INPUT 规则已存在: TCP ${port}"
     fi
-    if command -v netfilter-persistent &>/dev/null; then
-      netfilter-persistent save &>/dev/null || true
-      log "iptables 规则已持久化"
-    fi
-  elif command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     ufw allow "${port}/tcp"
     log "已添加 ufw 规则: TCP ${port}"
   else
-    warn "未检测到 iptables/ufw，请自行在云安全组放行端口 ${port}"
-  fi
-
-  # 可选: iptables-persistent
-  if ! pkg_installed iptables-persistent; then
-    ensure_pkg iptables-persistent 2>/dev/null || true
+    warn "未检测到 iptables/ufw，请在云安全组放行 TCP ${port}"
   fi
 }
 
-# ---------------------------------------------------------------------------
-# 主流程
-# ---------------------------------------------------------------------------
+configure_firewall() {
+  local socks_port="$1"
+  local http_port="$2"
+  local dns_ips local_cidrs
+
+  open_listen_port "${socks_port}"
+  open_listen_port "${http_port}"
+
+  if ! command -v iptables >/dev/null 2>&1; then
+    warn "没有 iptables，跳过代理出站隔离"
+    return 0
+  fi
+
+  dns_ips=$(awk '/^nameserver / { print $2 }' /etc/resolv.conf 2>/dev/null | awk 'BEGIN{n=0} /^[0-9.]+$/ && n<4 { print; n++ }')
+  if [[ -z "${dns_ips}" ]]; then
+    dns_ips="8.8.8.8 8.8.4.4"
+  fi
+  local_cidrs=$(ip -4 route show scope link 2>/dev/null | awk '{ print $1 }' | grep '/' || true)
+
+  write_egress_script "${dns_ips}" "${local_cidrs}"
+
+  cat > /etc/systemd/system/proxy-egress.service <<'EOF'
+[Unit]
+Description=Restrict SOCKS5 and HTTP proxy egress to the public Internet
+Before=microsocks.service tinyproxy-http.service
+
+[Service]
+Type=oneshot
+ExecStart=/etc/iptables/add-proxy-egress.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable proxy-egress.service >/dev/null
+  systemctl restart proxy-egress.service
+  log "已限制代理用户访问内网、回环和本机网段"
+}
+
+write_units() {
+  local socks_user="$1"
+  local socks_pass="$2"
+  local http_port="$3"
+  local bind_ip="$4"
+  local tinyproxy_bin="$5"
+
+  install -d -m 755 /etc/microsocks
+  cat > "${CREDS_FILE}" <<EOF
+SOCKS_PORT=${SOCKS_PORT}
+HTTP_PORT=${http_port}
+SOCKS_USER=${socks_user}
+SOCKS_PASS=${socks_pass}
+BIND_IP=${bind_ip}
+EOF
+  chown root:microsocks "${CREDS_FILE}"
+  chmod 640 "${CREDS_FILE}"
+
+  cat > /usr/local/bin/microsocks-start.sh <<EOF
+#!/bin/bash
+set -euo pipefail
+source /etc/microsocks/credentials.env
+args=(-i 0.0.0.0 -p "\${SOCKS_PORT}" -u "\${SOCKS_USER}" -P "\${SOCKS_PASS}")
+if [[ -n "\${BIND_IP:-}" ]]; then
+  args+=(-b "\${BIND_IP}")
+fi
+exec ${MICROSOCKS_BIN} "\${args[@]}"
+EOF
+  chown root:root /usr/local/bin/microsocks-start.sh
+  chmod 755 /usr/local/bin/microsocks-start.sh
+
+  cat > /etc/systemd/system/microsocks.service <<'EOF'
+[Unit]
+Description=SOCKS5 proxy (microsocks)
+After=network-online.target proxy-egress.service
+Wants=network-online.target proxy-egress.service
+
+[Service]
+Type=simple
+User=microsocks
+Group=microsocks
+ExecStart=/usr/local/bin/microsocks-start.sh
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  local bind_line=""
+  if valid_ipv4 "${bind_ip}"; then
+    bind_line="Bind ${bind_ip}"
+  fi
+  cat > "${TINYPROXY_CONFIG}" <<EOF
+Port ${http_port}
+Listen 0.0.0.0
+${bind_line}
+Timeout 600
+Syslog Off
+LogLevel Info
+PidFile "/run/tinyproxy-http/tinyproxy.pid"
+MaxClients 100
+StartServers 2
+MinSpareServers 1
+MaxSpareServers 4
+BasicAuth ${socks_user} ${socks_pass}
+DisableViaHeader Yes
+ConnectPort 443
+ConnectPort 563
+EOF
+  chown root:tinyproxy "${TINYPROXY_CONFIG}"
+  chmod 640 "${TINYPROXY_CONFIG}"
+
+  cat > /etc/systemd/system/tinyproxy-http.service <<EOF
+[Unit]
+Description=Authenticated HTTP CONNECT proxy (tinyproxy)
+After=network-online.target proxy-egress.service
+Wants=network-online.target proxy-egress.service
+
+[Service]
+Type=simple
+User=tinyproxy
+Group=tinyproxy
+RuntimeDirectory=tinyproxy-http
+RuntimeDirectoryMode=0750
+ExecStart=${tinyproxy_bin} -d -c ${TINYPROXY_CONFIG}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
 
 if systemctl is-active --quiet microsocks.service 2>/dev/null \
    || systemctl is-active --quiet tinyproxy-http.service 2>/dev/null; then
   warn "检测到已有代理服务，将重新部署并生成新凭据"
   systemctl stop microsocks.service tinyproxy-http.service 2>/dev/null || true
-  pkill -9 microsocks 2>/dev/null || true
 fi
 
-install_build_deps
-get_microsocks
-
-# 验证代理程序可用
+install_packages
+ensure_user microsocks
+if ! id tinyproxy >/dev/null 2>&1; then
+  err "tinyproxy 用户不存在，软件包安装可能不完整"
+fi
 if [[ ! -x "${MICROSOCKS_BIN}" ]]; then
   err "microsocks 安装失败"
 fi
@@ -394,80 +437,20 @@ TINYPROXY_BIN=$(command -v tinyproxy)
 
 SOCKS_PORT=$(pick_free_port)
 HTTP_PORT=$(pick_free_port "${SOCKS_PORT}")
-USER=$(openssl rand -hex 8)
-PASS=$(openssl rand -hex 12)
+SOCKS_USER=$(openssl rand -hex 8)
+SOCKS_PASS=$(openssl rand -hex 12)
+BIND_IP=$(default_ipv4 || true)
+if ! valid_ipv4 "${BIND_IP:-}"; then
+  BIND_IP=""
+fi
 
 log "生成随机凭据 (SOCKS5 ${SOCKS_PORT}, HTTP ${HTTP_PORT})..."
-mkdir -p /etc/microsocks
-cat > "${CREDS_FILE}" <<EOF
-SOCKS_PORT=${SOCKS_PORT}
-HTTP_PORT=${HTTP_PORT}
-SOCKS_USER=${USER}
-SOCKS_PASS=${PASS}
-EOF
-chmod 600 "${CREDS_FILE}"
-
-log "写入 SOCKS5 启动脚本与 systemd 服务..."
-cat > /usr/local/bin/microsocks-start.sh <<'SCRIPT'
-#!/bin/bash
-set -euo pipefail
-source /etc/microsocks/credentials.env
-exec /usr/local/bin/microsocks -i 0.0.0.0 -p "${SOCKS_PORT}" -u "${SOCKS_USER}" -P "${SOCKS_PASS}"
-SCRIPT
-chmod +x /usr/local/bin/microsocks-start.sh
-
-cat > /etc/systemd/system/microsocks.service <<'UNIT'
-[Unit]
-Description=SOCKS5 proxy (microsocks)
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/microsocks-start.sh
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-log "写入 HTTP 代理配置与 systemd 服务..."
-cat > "${TINYPROXY_CONFIG}" <<EOF
-User tinyproxy
-Group tinyproxy
-Port ${HTTP_PORT}
-Listen 0.0.0.0
-Timeout 600
-Syslog On
-LogLevel Info
-MaxClients 100
-BasicAuth ${USER} ${PASS}
-ConnectPort 443
-ConnectPort 563
-EOF
-chmod 600 "${TINYPROXY_CONFIG}"
-
-cat > /etc/systemd/system/tinyproxy-http.service <<EOF
-[Unit]
-Description=Authenticated HTTP CONNECT proxy (tinyproxy)
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=${TINYPROXY_BIN} -d -c ${TINYPROXY_CONFIG}
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-open_firewall_port "${SOCKS_PORT}"
-open_firewall_port "${HTTP_PORT}"
+write_units "${SOCKS_USER}" "${SOCKS_PASS}" "${HTTP_PORT}" "${BIND_IP}" "${TINYPROXY_BIN}"
+configure_firewall "${SOCKS_PORT}" "${HTTP_PORT}"
 
 log "启动 SOCKS5 与 HTTP 代理服务..."
 systemctl daemon-reload
-systemctl enable microsocks.service tinyproxy-http.service
+systemctl enable microsocks.service tinyproxy-http.service >/dev/null
 systemctl restart microsocks.service tinyproxy-http.service
 sleep 1
 
@@ -481,17 +464,18 @@ if ! systemctl is-active --quiet tinyproxy-http.service; then
 fi
 
 PUBLIC_IP=$(get_public_ip)
-SOCKS_URL="socks5://${USER}:${PASS}@${PUBLIC_IP}:${SOCKS_PORT}"
-HTTP_URL="http://${USER}:${PASS}@${PUBLIC_IP}:${HTTP_PORT}"
+SOCKS_URL="socks5://${SOCKS_USER}:${SOCKS_PASS}@${PUBLIC_IP}:${SOCKS_PORT}"
+HTTP_URL="http://${SOCKS_USER}:${SOCKS_PASS}@${PUBLIC_IP}:${HTTP_PORT}"
 
+umask 077
 cat > "${INFO_FILE}" <<EOF
 SOCKS5 + HTTP 代理连接信息
 =========================
 服务器:      ${PUBLIC_IP}
 SOCKS5 端口: ${SOCKS_PORT}
 HTTP 端口:   ${HTTP_PORT}
-用户名:      ${USER}
-密码:        ${PASS}
+用户名:      ${SOCKS_USER}
+密码:        ${SOCKS_PASS}
 
 SOCKS5 URL:
 ${SOCKS_URL}
@@ -509,20 +493,20 @@ ${HTTP_URL}
 
 凭据文件: ${CREDS_FILE}
 EOF
-
-if [[ -n "${SUDO_USER:-}" ]]; then
+chmod 600 "${INFO_FILE}"
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
   chown "${SUDO_USER}:${SUDO_USER}" "${INFO_FILE}" 2>/dev/null || true
 fi
 
 log "测试 SOCKS5 代理连接..."
-if curl -s --max-time 10 -x "${SOCKS_URL}" https://httpbin.org/ip &>/dev/null; then
+if curl -s --max-time 15 -x "${SOCKS_URL}" https://api.ipify.org >/dev/null; then
   log "SOCKS5 代理测试通过"
 else
   warn "SOCKS5 代理测试未通过，请检查云安全组是否放行 TCP ${SOCKS_PORT}"
 fi
 
 log "测试 HTTP 代理连接（HTTPS CONNECT）..."
-if curl -s --max-time 10 -x "${HTTP_URL}" https://httpbin.org/ip &>/dev/null; then
+if curl -s --max-time 15 -x "${HTTP_URL}" https://api.ipify.org >/dev/null; then
   log "HTTP 代理测试通过"
 else
   warn "HTTP 代理测试未通过，请检查云安全组是否放行 TCP ${HTTP_PORT}"
@@ -535,8 +519,8 @@ echo "============================================"
 echo "服务器:      ${PUBLIC_IP}"
 echo "SOCKS5 端口: ${SOCKS_PORT}"
 echo "HTTP 端口:   ${HTTP_PORT}"
-echo "用户名:      ${USER}"
-echo "密码:        ${PASS}"
+echo "用户名:      ${SOCKS_USER}"
+echo "密码:        ${SOCKS_PASS}"
 echo ""
 echo "SOCKS5 URL:"
 echo "  ${SOCKS_URL}"

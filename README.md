@@ -8,23 +8,26 @@
 
 ## 功能
 
-- 自动安装 tinyproxy，并编译或下载 microsocks
+- 自动安装 tinyproxy；优先安装发行版 microsocks，没有软件包时从上游源码编译
 - 同时部署 SOCKS5 与带 Basic Auth 的 HTTP 代理
 - 为两种协议随机生成独立端口，共用随机用户名和密码
-- 配置独立的 systemd 服务，开机自启
-- 自动配置 iptables / ufw 防火墙规则
-- 部署完成后输出连接信息并保存到本地文件
+- 配置独立的 systemd 服务，以非 root 用户开机自启
+- 只追加本服务的防火墙规则，不修改 FORWARD、NAT 或已有 OpenVPN 链
+- 部署完成后输出连接信息并保存到仅所有者可读的本地文件
 
 ## 快速安装
 
+先下载并查看脚本，再运行：
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main/install-socks5-proxy.sh | sudo bash
+curl -fsSL -o install-socks5-proxy.sh https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main/install-socks5-proxy.sh
+sudo bash install-socks5-proxy.sh
 ```
 
-或直接下载后运行：
+已审查过脚本内容时，也可以一行执行：
 
 ```bash
-sudo bash install-socks5-proxy.sh
+curl -fsSL https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main/install-socks5-proxy.sh | sudo bash
 ```
 
 ## 要求
@@ -35,9 +38,11 @@ sudo bash install-socks5-proxy.sh
 
 ## 安全建议
 
-- 生产环境优先在云安全组中限制允许访问的源 IP，不要只依赖用户名和密码。
-- 部署后妥善保存 `credentials.env`，不要提交连接信息或真实凭据到 Git 仓库。
+- 生产环境优先在云安全组中限制允许访问的源 IP。SOCKS5 密码和 HTTP Basic 认证都是明文，代理入口本身没有 TLS。
+- 部署后妥善保存 `credentials.env` 和 `socks5-proxy-info.txt`。两者分别是 `640` 和 `600`，不要提交连接信息或真实凭据到 Git 仓库。
 - 使用 `curl | bash` 前建议先下载并审查脚本；凭据疑似泄露时应重新部署或手动轮换。
+- 脚本不会解除 apt hold，不会使用 `dpkg --force-depends`，也不会下载没有校验和的预编译二进制。
+- 出站隔离只匹配 `microsocks` 和 `tinyproxy` 用户，阻止代理访问内网、回环和本机所在网段。已建立连接的回包会放行。OpenVPN 的 FORWARD、NAT 规则不会被修改。
 
 ## 服务管理
 
