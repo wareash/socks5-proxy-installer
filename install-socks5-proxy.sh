@@ -26,6 +26,9 @@ fi
 CREDS_FILE="/etc/microsocks/credentials.env"
 TINYPROXY_CONFIG="/etc/microsocks/tinyproxy.conf"
 EGRESS_SCRIPT="/etc/iptables/add-proxy-egress.sh"
+NFT_CONFIG="/etc/microsocks/egress.nft"
+TLS_CONFIG="/etc/nginx/socks5-proxy-stream.conf"
+NGINX_CONFIG="/etc/nginx/nginx.conf"
 INFO_FILE="${HOME}/socks5-proxy-info.txt"
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && -d "/home/${SUDO_USER}" ]]; then
   INFO_FILE="/home/${SUDO_USER}/socks5-proxy-info.txt"
@@ -34,6 +37,60 @@ BUILD_DIR="/tmp/microsocks-build-$$"
 MICROSOCKS_REPO="https://github.com/rofl0r/microsocks.git"
 TINYPROXY_WAS_INSTALLED=false
 MICROSOCKS_BIN=""
+ROTATE_CREDS=false
+TLS_ONLY=false
+TLS_DOMAIN=""
+TLS_PORT=""
+TLS_CERT=""
+TLS_KEY=""
+CONNECT_PORTS="443,563,8443,8888"
+MAX_CLIENTS="${MAX_CLIENTS:-300}"
+TLS_REQUESTED=false
+
+usage() {
+  cat <<'EOF'
+用法: sudo bash install-socks5-proxy.sh [选项]
+  --tls-domain 域名 --cert fullchain.pem --key privkey.pem  启用 nginx stream HTTPS 代理
+  --tls-port 端口       TLS 监听端口（默认 8443）
+  --tls-only            SOCKS5 和 HTTP 明文入口只监听本机（需启用 TLS）
+  --rotate-creds        重新生成用户名和密码（保留原端口）
+  --connect-ports 列表  允许 CONNECT 的端口，逗号分隔（默认 443,563,8443,8888）
+  --max-clients 数量    tinyproxy 并发上限（默认 300，也可设置 MAX_CLIENTS）
+EOF
+}
+
+while (( $# )); do
+  case "$1" in
+    --tls-only) TLS_ONLY=true; shift ;;
+    --rotate-creds) ROTATE_CREDS=true; shift ;;
+    --tls-domain|--tls-port|--cert|--key|--connect-ports|--max-clients)
+      (( $# >= 2 )) || err "$1 缺少参数"
+      [[ -n "$2" && "$2" != --* ]] || err "$1 缺少参数"
+      case "$1" in
+        --tls-domain) TLS_DOMAIN="$2"; TLS_REQUESTED=true ;;
+        --tls-port) TLS_PORT="$2"; TLS_REQUESTED=true ;;
+        --cert) TLS_CERT="$2"; TLS_REQUESTED=true ;;
+        --key) TLS_KEY="$2"; TLS_REQUESTED=true ;;
+        --connect-ports) CONNECT_PORTS="$2" ;;
+        --max-clients) MAX_CLIENTS="$2" ;;
+      esac
+      shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) err "未知参数: $1" ;;
+  esac
+done
+
+valid_port() {
+  [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+[[ "${MAX_CLIENTS}" =~ ^[0-9]{1,5}$ ]] && (( 10#${MAX_CLIENTS} >= 1 && 10#${MAX_CLIENTS} <= 10000 )) || err "--max-clients 必须在 1-10000 之间"
+[[ "${CONNECT_PORTS}" =~ ^[0-9,]+$ ]] || err "--connect-ports 必须是逗号分隔的 TCP 端口"
+IFS=, read -ra CONNECT_PORT_LIST <<< "${CONNECT_PORTS}"
+for port in "${CONNECT_PORT_LIST[@]}"; do
+  valid_port "${port}" || err "无效的 CONNECT 端口: ${port}"
+done
+[[ "${CONNECT_PORTS}" != *, ]] || err "CONNECT 端口列表不能以逗号结尾"
 
 cleanup_build() {
   rm -rf "${BUILD_DIR}"
@@ -127,6 +184,10 @@ install_packages() {
     TINYPROXY_WAS_INSTALLED=true
   fi
   apt_install tinyproxy
+  if [[ -n "${TLS_DOMAIN}" ]]; then
+    apt_install nginx libnginx-mod-stream
+    [[ -f "${NGINX_CONFIG}" ]] || err "找不到 nginx 主配置"
+  fi
   if ! command -v tinyproxy >/dev/null 2>&1; then
     err "tinyproxy 安装失败。请手动执行: apt-get install -y tinyproxy"
   fi
@@ -233,33 +294,68 @@ EOF
 
 open_listen_port() {
   local port="$1"
-  if command -v iptables >/dev/null 2>&1; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "${port}/tcp"
+    log "已添加 ufw 规则: TCP ${port}"
+  elif command -v iptables >/dev/null 2>&1; then
     if ! iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null; then
       # 追加到末尾，避免插到 OpenVPN 规则前面改变既有匹配顺序。
       iptables -A INPUT -p tcp --dport "${port}" -j ACCEPT
-      log "已追加 iptables INPUT 规则: TCP ${port}"
+      log "已追加 iptables INPUT 规则: TCP ${port}（请自行持久化或使用 UFW）"
     else
       log "iptables INPUT 规则已存在: TCP ${port}"
     fi
-  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow "${port}/tcp"
-    log "已添加 ufw 规则: TCP ${port}"
   else
     warn "未检测到 iptables/ufw，请在云安全组放行 TCP ${port}"
   fi
 }
 
+write_nft_egress() {
+  local dns_ips="$1" local_cidrs="$2" ip cidr
+  install -d -m 755 /etc/microsocks
+  cat > "${NFT_CONFIG}" <<'EOF'
+add table inet proxy_egress
+add chain inet proxy_egress output { type filter hook output priority 0; policy accept; }
+add rule inet proxy_egress output meta skuid { "microsocks", "tinyproxy" } ct state established,related accept
+EOF
+  for ip in ${dns_ips}; do
+    valid_ipv4 "${ip}" || continue
+    echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip daddr ${ip} udp dport 53 accept" >> "${NFT_CONFIG}"
+    echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip daddr ${ip} tcp dport 53 accept" >> "${NFT_CONFIG}"
+  done
+  for cidr in \
+    0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
+    169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 \
+    192.0.2.0/24 198.51.100.0/24 203.0.113.0/24 \
+    224.0.0.0/4 240.0.0.0/4 ${local_cidrs}; do
+    valid_cidr "${cidr}" || continue
+    echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip daddr ${cidr} reject" >> "${NFT_CONFIG}"
+  done
+  for cidr in ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8 2001:db8::/32; do
+    echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip6 daddr ${cidr} reject" >> "${NFT_CONFIG}"
+  done
+  # IPv6 local network routes also need protection (e.g. a public on-link /64).
+  while read -r cidr; do
+    [[ "${cidr}" =~ ^[0-9a-fA-F:]+/[0-9]{1,3}$ ]] || continue
+    echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip6 daddr ${cidr} reject" >> "${NFT_CONFIG}"
+  done < <(ip -6 route show scope link 2>/dev/null | awk '{print $1}')
+  chmod 600 "${NFT_CONFIG}"
+}
+
 configure_firewall() {
-  local socks_port="$1"
-  local http_port="$2"
+  local socks_port="$1" http_port="$2"
   local dns_ips local_cidrs
 
-  open_listen_port "${socks_port}"
-  open_listen_port "${http_port}"
+  if [[ "${TLS_ONLY}" == false ]]; then
+    open_listen_port "${socks_port}"
+    open_listen_port "${http_port}"
+  fi
+  if [[ -n "${TLS_DOMAIN}" ]]; then
+    open_listen_port "${TLS_PORT}"
+  fi
 
-  if ! command -v iptables >/dev/null 2>&1; then
-    warn "没有 iptables，跳过代理出站隔离"
-    return 0
+  if ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
+    err "没有 nft/iptables，无法配置代理出站隔离"
   fi
 
   dns_ips=$(awk '/^nameserver / { print $2 }' /etc/resolv.conf 2>/dev/null | awk 'BEGIN{n=0} /^[0-9.]+$/ && n<4 { print; n++ }')
@@ -268,25 +364,49 @@ configure_firewall() {
   fi
   local_cidrs=$(ip -4 route show scope link 2>/dev/null | awk '{ print $1 }' | grep '/' || true)
 
-  write_egress_script "${dns_ips}" "${local_cidrs}"
-
-  cat > /etc/systemd/system/proxy-egress.service <<'EOF'
+  if command -v nft >/dev/null 2>&1; then
+    write_nft_egress "${dns_ips}" "${local_cidrs}"
+    cat > /etc/systemd/system/proxy-egress.service <<EOF
 [Unit]
 Description=Restrict SOCKS5 and HTTP proxy egress to the public Internet
 Before=microsocks.service tinyproxy-http.service
 
 [Service]
 Type=oneshot
-ExecStart=/etc/iptables/add-proxy-egress.sh
+ExecStart=/usr/sbin/nft -f ${NFT_CONFIG}
+ExecStartPre=-/usr/sbin/nft delete table inet proxy_egress
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
+  else
+    write_egress_script "${dns_ips}" "${local_cidrs}"
+    cat > /etc/systemd/system/proxy-egress.service <<EOF
+[Unit]
+Description=Restrict SOCKS5 and HTTP proxy egress to the public Internet
+Before=microsocks.service tinyproxy-http.service
 
+[Service]
+Type=oneshot
+ExecStart=${EGRESS_SCRIPT}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  fi
   systemctl daemon-reload
   systemctl enable proxy-egress.service >/dev/null
   systemctl restart proxy-egress.service
+  if command -v nft >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1; then
+    # Drop only this installer's legacy OUTPUT jump, not other firewall chains.
+    for user in microsocks tinyproxy; do
+      while iptables -C OUTPUT -m owner --uid-owner "${user}" -j PROXY_EGRESS 2>/dev/null; do
+        iptables -D OUTPUT -m owner --uid-owner "${user}" -j PROXY_EGRESS
+      done
+    done
+  fi
   log "已限制代理用户访问内网、回环和本机网段"
 }
 
@@ -296,6 +416,12 @@ write_units() {
   local http_port="$3"
   local bind_ip="$4"
   local tinyproxy_bin="$5"
+  local socks_listen="0.0.0.0"
+  local http_listen="0.0.0.0"
+  if [[ "${TLS_ONLY}" == true ]]; then
+    socks_listen="127.0.0.1"
+    http_listen="127.0.0.1"
+  fi
 
   install -d -m 755 /etc/microsocks
   cat > "${CREDS_FILE}" <<EOF
@@ -304,6 +430,11 @@ HTTP_PORT=${http_port}
 SOCKS_USER=${socks_user}
 SOCKS_PASS=${socks_pass}
 BIND_IP=${bind_ip}
+TLS_DOMAIN=${TLS_DOMAIN}
+TLS_PORT=${TLS_PORT}
+TLS_CERT=${TLS_CERT}
+TLS_KEY=${TLS_KEY}
+TLS_ONLY=${TLS_ONLY}
 EOF
   chown root:microsocks "${CREDS_FILE}"
   chmod 640 "${CREDS_FILE}"
@@ -312,7 +443,7 @@ EOF
 #!/bin/bash
 set -euo pipefail
 source /etc/microsocks/credentials.env
-args=(-i 0.0.0.0 -p "\${SOCKS_PORT}" -u "\${SOCKS_USER}" -P "\${SOCKS_PASS}")
+args=(-i ${socks_listen} -p "\${SOCKS_PORT}" -u "\${SOCKS_USER}" -P "\${SOCKS_PASS}")
 if [[ -n "\${BIND_IP:-}" ]]; then
   args+=(-b "\${BIND_IP}")
 fi
@@ -325,7 +456,8 @@ EOF
 [Unit]
 Description=SOCKS5 proxy (microsocks)
 After=network-online.target proxy-egress.service
-Wants=network-online.target proxy-egress.service
+Wants=network-online.target
+Requires=proxy-egress.service
 
 [Service]
 Type=simple
@@ -334,6 +466,7 @@ Group=microsocks
 ExecStart=/usr/local/bin/microsocks-start.sh
 Restart=on-failure
 RestartSec=5
+LimitNOFILE=65536
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -358,26 +491,24 @@ WantedBy=multi-user.target
 EOF
 
   local bind_line=""
-  if valid_ipv4 "${bind_ip}"; then
+  if valid_ipv4 "${bind_ip}" && [[ "${TLS_ONLY}" == false ]]; then
     bind_line="Bind ${bind_ip}"
   fi
   cat > "${TINYPROXY_CONFIG}" <<EOF
 Port ${http_port}
-Listen 0.0.0.0
+Listen ${http_listen}
 ${bind_line}
 Timeout 600
 Syslog Off
 LogLevel Info
 PidFile "/run/tinyproxy-http/tinyproxy.pid"
-MaxClients 100
-StartServers 2
-MinSpareServers 1
-MaxSpareServers 4
+MaxClients ${MAX_CLIENTS}
 BasicAuth ${socks_user} ${socks_pass}
 DisableViaHeader Yes
-ConnectPort 443
-ConnectPort 563
 EOF
+  for port in "${CONNECT_PORT_LIST[@]}"; do
+    echo "ConnectPort $((10#${port}))" >> "${TINYPROXY_CONFIG}"
+  done
   chown root:tinyproxy "${TINYPROXY_CONFIG}"
   chmod 640 "${TINYPROXY_CONFIG}"
 
@@ -385,7 +516,8 @@ EOF
 [Unit]
 Description=Authenticated HTTP CONNECT proxy (tinyproxy)
 After=network-online.target proxy-egress.service
-Wants=network-online.target proxy-egress.service
+Wants=network-online.target
+Requires=proxy-egress.service
 
 [Service]
 Type=simple
@@ -396,6 +528,7 @@ RuntimeDirectoryMode=0750
 ExecStart=${tinyproxy_bin} -d -c ${TINYPROXY_CONFIG}
 Restart=on-failure
 RestartSec=5
+LimitNOFILE=65536
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -419,9 +552,95 @@ WantedBy=multi-user.target
 EOF
 }
 
+configure_tls() {
+  [[ -n "${TLS_DOMAIN}" ]] || return 0
+  # Debian/Ubuntu load libnginx-mod-stream from modules-enabled at the top level.
+  if ! grep -Fxq "include ${TLS_CONFIG};" "${NGINX_CONFIG}"; then
+    printf '\ninclude %s;\n' "${TLS_CONFIG}" >> "${NGINX_CONFIG}"
+  fi
+  cat > "${TLS_CONFIG}" <<EOF
+stream {
+    server {
+        listen ${TLS_PORT} ssl;
+        ssl_certificate ${TLS_CERT};
+        ssl_certificate_key ${TLS_KEY};
+        ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_pass 127.0.0.1:${HTTP_PORT};
+        proxy_connect_timeout 5s;
+        proxy_timeout 600s;
+    }
+}
+EOF
+  nginx -t || err "nginx 配置检查失败；未重启 nginx，请修复配置后重跑"
+  systemctl enable nginx.service >/dev/null
+  if systemctl is-active --quiet nginx.service; then
+    systemctl reload nginx.service
+  else
+    systemctl start nginx.service
+  fi
+  systemctl is-active --quiet nginx.service || err "nginx TLS 代理启动失败"
+}
+
+read_saved_value() {
+  local key="$1"
+  sed -n "s/^${key}=//p" "${CREDS_FILE}" | head -n 1
+}
+
+if [[ -f "${CREDS_FILE}" ]]; then
+  saved_socks_port=$(read_saved_value SOCKS_PORT)
+  saved_http_port=$(read_saved_value HTTP_PORT)
+  saved_user=$(read_saved_value SOCKS_USER)
+  saved_pass=$(read_saved_value SOCKS_PASS)
+  saved_bind_ip=$(read_saved_value BIND_IP)
+  valid_port "${saved_socks_port}" && valid_port "${saved_http_port}" \
+    && [[ "${saved_socks_port}" != "${saved_http_port}" ]] \
+    && [[ "${saved_user}" =~ ^[a-zA-Z0-9_-]+$ && "${saved_pass}" =~ ^[a-zA-Z0-9_-]+$ ]] \
+    || err "现有凭据文件无效，请修复 ${CREDS_FILE} 后重试"
+  SOCKS_PORT="${saved_socks_port}"
+  HTTP_PORT="${saved_http_port}"
+  BIND_IP="${saved_bind_ip}"
+  [[ -z "${BIND_IP}" ]] || valid_ipv4 "${BIND_IP}" || err "现有 BIND_IP 无效"
+  if [[ "${TLS_REQUESTED}" == false ]]; then
+    TLS_DOMAIN=$(read_saved_value TLS_DOMAIN)
+    TLS_PORT=$(read_saved_value TLS_PORT)
+    TLS_CERT=$(read_saved_value TLS_CERT)
+    TLS_KEY=$(read_saved_value TLS_KEY)
+  fi
+  if [[ "${TLS_ONLY}" == false && "$(read_saved_value TLS_ONLY)" == true ]]; then
+    TLS_ONLY=true
+  fi
+else
+  SOCKS_PORT=""
+  HTTP_PORT=""
+  BIND_IP=""
+fi
+
+if [[ -n "${TLS_DOMAIN}${TLS_PORT}${TLS_CERT}${TLS_KEY}" ]]; then
+  [[ -n "${TLS_DOMAIN}" && -n "${TLS_CERT}" && -n "${TLS_KEY}" ]] \
+    || err "TLS 需要 --tls-domain、--cert 和 --key（重跑时也可复用原配置）"
+  TLS_PORT="${TLS_PORT:-8443}"
+  [[ "${TLS_DOMAIN}" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "${TLS_DOMAIN}" == *.* ]] \
+    || err "TLS 域名无效"
+  valid_port "${TLS_PORT}" || err "TLS 端口无效"
+  [[ "${TLS_PORT}" != "${SOCKS_PORT}" && "${TLS_PORT}" != "${HTTP_PORT}" ]] || err "TLS 端口与代理端口冲突"
+  [[ "${TLS_CERT}" = /* && "${TLS_KEY}" = /* && -r "${TLS_CERT}" && -r "${TLS_KEY}" ]] \
+    || err "证书和私钥必须是可读的绝对路径"
+  openssl x509 -in "${TLS_CERT}" -noout -checkhost "${TLS_DOMAIN}" | grep -q 'does match' \
+    || err "证书与 TLS 域名不匹配"
+  openssl x509 -in "${TLS_CERT}" -noout -checkend 0 >/dev/null \
+    || err "TLS 证书已过期"
+  cert_hash=$(openssl x509 -in "${TLS_CERT}" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256)
+  key_hash=$(openssl pkey -in "${TLS_KEY}" -pubout -outform DER | openssl dgst -sha256)
+  [[ "${cert_hash}" == "${key_hash}" ]] || err "证书与私钥不匹配"
+  [[ "${TLS_CERT}" =~ ^/[a-zA-Z0-9_./+-]+$ && "${TLS_KEY}" =~ ^/[a-zA-Z0-9_./+-]+$ ]] \
+    || err "证书路径只能包含字母、数字、下划线、点、斜线、加号和横线"
+elif [[ "${TLS_ONLY}" == true ]]; then
+  err "--tls-only 必须配合 TLS 参数使用"
+fi
+
 if systemctl is-active --quiet microsocks.service 2>/dev/null \
    || systemctl is-active --quiet tinyproxy-http.service 2>/dev/null; then
-  warn "检测到已有代理服务，将重新部署并生成新凭据"
+  warn "检测到已有代理服务，重新部署（默认保留端口和凭据）"
   systemctl stop microsocks.service tinyproxy-http.service 2>/dev/null || true
 fi
 
@@ -435,18 +654,29 @@ if [[ ! -x "${MICROSOCKS_BIN}" ]]; then
 fi
 TINYPROXY_BIN=$(command -v tinyproxy)
 
-SOCKS_PORT=$(pick_free_port)
-HTTP_PORT=$(pick_free_port "${SOCKS_PORT}")
-SOCKS_USER=$(openssl rand -hex 8)
-SOCKS_PASS=$(openssl rand -hex 12)
-BIND_IP=$(default_ipv4 || true)
+if [[ -z "${SOCKS_PORT}" ]]; then
+  SOCKS_PORT=$(pick_free_port "${TLS_PORT}")
+  HTTP_PORT=$(pick_free_port "${SOCKS_PORT}")
+  while [[ "${HTTP_PORT}" == "${TLS_PORT}" ]]; do
+    HTTP_PORT=$(pick_free_port "${SOCKS_PORT}")
+  done
+  BIND_IP=$(default_ipv4 || true)
+fi
 if ! valid_ipv4 "${BIND_IP:-}"; then
   BIND_IP=""
 fi
-
-log "生成随机凭据 (SOCKS5 ${SOCKS_PORT}, HTTP ${HTTP_PORT})..."
+if [[ -f "${CREDS_FILE}" && "${ROTATE_CREDS}" == false ]]; then
+  SOCKS_USER="${saved_user}"
+  SOCKS_PASS="${saved_pass}"
+  log "保留现有端口和账号密码 (SOCKS5 ${SOCKS_PORT}, HTTP ${HTTP_PORT})"
+else
+  SOCKS_USER=$(openssl rand -hex 8)
+  SOCKS_PASS=$(openssl rand -hex 12)
+  log "生成随机账号密码 (SOCKS5 ${SOCKS_PORT}, HTTP ${HTTP_PORT})"
+fi
 write_units "${SOCKS_USER}" "${SOCKS_PASS}" "${HTTP_PORT}" "${BIND_IP}" "${TINYPROXY_BIN}"
 configure_firewall "${SOCKS_PORT}" "${HTTP_PORT}"
+configure_tls
 
 log "启动 SOCKS5 与 HTTP 代理服务..."
 systemctl daemon-reload
@@ -464,8 +694,16 @@ if ! systemctl is-active --quiet tinyproxy-http.service; then
 fi
 
 PUBLIC_IP=$(get_public_ip)
-SOCKS_URL="socks5://${SOCKS_USER}:${SOCKS_PASS}@${PUBLIC_IP}:${SOCKS_PORT}"
-HTTP_URL="http://${SOCKS_USER}:${SOCKS_PASS}@${PUBLIC_IP}:${HTTP_PORT}"
+PLAIN_IP="${PUBLIC_IP}"
+if [[ "${TLS_ONLY}" == true ]]; then
+  PLAIN_IP="127.0.0.1"
+fi
+SOCKS_URL="socks5://${SOCKS_USER}:${SOCKS_PASS}@${PLAIN_IP}:${SOCKS_PORT}"
+HTTP_URL="http://${SOCKS_USER}:${SOCKS_PASS}@${PLAIN_IP}:${HTTP_PORT}"
+TLS_URL=""
+if [[ -n "${TLS_DOMAIN}" ]]; then
+  TLS_URL="https://${SOCKS_USER}:${SOCKS_PASS}@${TLS_DOMAIN}:${TLS_PORT}"
+fi
 
 umask 077
 cat > "${INFO_FILE}" <<EOF
@@ -477,15 +715,21 @@ HTTP 端口:   ${HTTP_PORT}
 用户名:      ${SOCKS_USER}
 密码:        ${SOCKS_PASS}
 
-SOCKS5 URL:
+EOF
+if [[ -n "${TLS_URL}" ]]; then
+  printf 'HTTPS 代理 URL（推荐）:\n%s\n\n' "${TLS_URL}" >> "${INFO_FILE}"
+fi
+cat >> "${INFO_FILE}" <<EOF
+SOCKS5 URL（${TLS_ONLY} 表示仅本机可用）:
 ${SOCKS_URL}
 
-HTTP URL（支持 HTTPS CONNECT）:
+HTTP URL（${TLS_ONLY} 表示仅本机可用）:
 ${HTTP_URL}
 
 服务管理:
   sudo systemctl status microsocks
   sudo systemctl status tinyproxy-http
+  sudo systemctl status nginx
   sudo systemctl restart microsocks
   sudo systemctl restart tinyproxy-http
   sudo systemctl stop microsocks
@@ -509,7 +753,15 @@ log "测试 HTTP 代理连接（HTTPS CONNECT）..."
 if curl -s --max-time 15 -x "${HTTP_URL}" https://api.ipify.org >/dev/null; then
   log "HTTP 代理测试通过"
 else
-  warn "HTTP 代理测试未通过，请检查云安全组是否放行 TCP ${HTTP_PORT}"
+  warn "HTTP 代理测试未通过，请检查 TCP ${HTTP_PORT} 与代理服务"
+fi
+if [[ -n "${TLS_URL}" ]]; then
+  log "测试 TLS 代理连接..."
+  if curl -fsS --max-time 15 -x "${TLS_URL}" https://api.ipify.org >/dev/null; then
+    log "TLS 代理测试通过"
+  else
+    warn "TLS 代理测试未通过，请检查域名解析、证书和云安全组 TCP ${TLS_PORT}"
+  fi
 fi
 
 echo ""
@@ -522,6 +774,14 @@ echo "HTTP 端口:   ${HTTP_PORT}"
 echo "用户名:      ${SOCKS_USER}"
 echo "密码:        ${SOCKS_PASS}"
 echo ""
+if [[ -n "${TLS_URL}" ]]; then
+  echo "HTTPS 代理 URL（推荐）:"
+  echo "  ${TLS_URL}"
+  echo ""
+fi
+if [[ "${TLS_ONLY}" == true ]]; then
+  echo "SOCKS5 与 HTTP 明文入口仅在 127.0.0.1 监听"
+fi
 echo "SOCKS5 URL:"
 echo "  ${SOCKS_URL}"
 echo ""

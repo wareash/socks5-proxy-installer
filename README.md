@@ -4,15 +4,17 @@
 
 > **项目状态：持续维护。** 适用于 Debian / Ubuntu 服务器的轻量代理部署；脚本需要 root 权限并会修改 systemd 与防火墙配置。
 >
-> HTTP 入口支持普通 HTTP 请求和 HTTPS `CONNECT` 隧道。它使用 `http://` 代理 URL，不是客户端到代理服务器之间使用 TLS 的 `https://` 代理。
+> 默认 HTTP 入口仍为明文 `http://` 代理；可选 nginx stream TLS 入口提供客户端到代理的加密 `https://` 代理，适合跨境链路。
 
 ## 功能
 
 - 自动安装 tinyproxy；优先安装发行版 microsocks，没有软件包时从上游源码编译
 - 同时部署 SOCKS5 与带 Basic Auth 的 HTTP 代理
-- 为两种协议随机生成独立端口，共用随机用户名和密码
+- 首次安装随机生成端口和共用账号密码；重跑默认保留，`--rotate-creds` 才轮换密码
 - 配置独立的 systemd 服务，以非 root 用户开机自启
-- 只追加本服务的防火墙规则，不修改 FORWARD、NAT 或已有 OpenVPN 链
+- 可选 TLS 加密入口及 `--tls-only` 本机明文监听；支持指定 CONNECT 端口
+- tinyproxy 默认 MaxClients 300，服务文件描述符上限 65536
+- 活跃 UFW 优先放行入口；出站隔离优先 nftables，否则回退 iptables，不修改 FORWARD、NAT 或已有 OpenVPN 链
 - 部署完成后输出连接信息并保存到仅所有者可读的本地文件
 
 ## 快速安装
@@ -30,25 +32,48 @@ sudo bash install-socks5-proxy.sh
 curl -fsSL https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main/install-socks5-proxy.sh | sudo bash
 ```
 
+## 启用 TLS 加密代理
+
+准备解析到服务器公网 IP 的域名及**已签发的有效证书**（fullchain 和私钥）。脚本不会自动签证书；证书续期由你的现有 ACME 工具负责。证书续期后重载 nginx：`sudo systemctl reload nginx`。首次安装或升级现有节点均可运行：
+
+```bash
+sudo bash install-socks5-proxy.sh \
+  --tls-domain proxy.example.com --tls-port 8443 \
+  --cert /etc/letsencrypt/live/proxy.example.com/fullchain.pem \
+  --key /etc/letsencrypt/live/proxy.example.com/privkey.pem \
+  --tls-only
+```
+
+脚本验证域名、证书有效期及私钥匹配，安装 nginx 的 stream 模块，将 TLS 流量转到本机的 tinyproxy HTTP 端口；nginx 会加入独立的顶层 stream 配置，已有其他 nginx 站点配置不会被覆盖。TLS 和原 HTTP 代理使用同一 Basic Auth 凭据。云安全组仅需放行 TLS 端口（如 TCP 8443）；`--tls-only` 使 SOCKS5 和 HTTP 明文监听在 `127.0.0.1`，不再允许远端访问。旧的 UFW/iptables 放行规则不会自动删除，按实际规则人工清理即可。
+
+```bash
+curl -x 'https://用户名:密码@proxy.example.com:8443' https://gemini.google.com/app
+```
+
+`--tls-only` 不会部署加密 SOCKS5；仅 HTTPS 代理入口可远程使用。不要将 `http://` 或 `socks5://` 明文端口用于跨境敏感域名；这些握手中的域名和认证信息可能被链路设备读取或干扰。Chrome `--proxy-server`、Docker daemon 等不支持 HTTPS 上游代理的客户端，可在客户端本机使用监听 `127.0.0.1` 的 HTTP→HTTPS 转发器，或通过 SSH `-D` 建立加密 SOCKS5 隧道；**不要直接改用公网明文端口**。
+
+重新运行脚本默认沿用端口、账号密码及已保存的 TLS 设置；证书路径或域名变更时重新传入全部 TLS 参数。若需要轮换密码，增加 `--rotate-creds`（端口仍保留，客户端需同步更新）。增加 `--connect-ports 443,563,8443,8888` 可自定义 CONNECT 白名单（不会取消出站隔离）；增加 `--max-clients 300` 或设置 `MAX_CLIENTS=300` 可调整并发上限。启用 `--tls-only` 后重跑仍保持本机监听。
+
 ## 要求
 
 - Debian / Ubuntu 系统
 - root 权限
-- 云服务器需在安全组中放行脚本生成的两个 TCP 端口
+- 云服务器需在安全组中放行使用的 TCP 端口：默认 SOCKS5/HTTP 两个端口，TLS-only 模式仅 TLS 端口
 
 ## 安全建议
 
-- 生产环境优先在云安全组中限制允许访问的源 IP。SOCKS5 密码和 HTTP Basic 认证都是明文，代理入口本身没有 TLS。
+- 生产环境优先在云安全组中限制允许访问的源 IP。默认 SOCKS5 和 HTTP Basic 认证在公网链路上是明文，建议启用 TLS 与 `--tls-only`。
 - 部署后妥善保存 `credentials.env` 和 `socks5-proxy-info.txt`。两者分别是 `640` 和 `600`，不要提交连接信息或真实凭据到 Git 仓库。
-- 使用 `curl | bash` 前建议先下载并审查脚本；凭据疑似泄露时应重新部署或手动轮换。
+- 使用 `curl | bash` 前建议先下载并审查脚本；凭据疑似泄露时用 `--rotate-creds` 轮换。
 - 脚本不会解除 apt hold，不会使用 `dpkg --force-depends`，也不会下载没有校验和的预编译二进制。
-- 出站隔离只匹配 `microsocks` 和 `tinyproxy` 用户，阻止代理访问内网、回环和本机所在网段。已建立连接的回包会放行。OpenVPN 的 FORWARD、NAT 规则不会被修改。
+- 出站隔离只匹配 `microsocks` 和 `tinyproxy` 用户，阻止代理访问内网、回环和本机所在网段。已建立连接的回包会放行；如果没有 nft/iptables，脚本会停止安装而不是放行代理出站。OpenVPN 的 FORWARD、NAT 规则不会被修改。
 
 ## 服务管理
 
 ```bash
 sudo systemctl status microsocks
 sudo systemctl status tinyproxy-http
+sudo systemctl status nginx  # 启用 TLS 时
 sudo systemctl restart microsocks
 sudo systemctl restart tinyproxy-http
 sudo systemctl stop microsocks
@@ -76,8 +101,11 @@ HTTP 端口:   41876
 SOCKS5 URL:
 socks5://a1b2c3d4e5f6g7h8:x9y8z7w6v5u4t3s2r1q0p9o8@203.0.113.10:38921
 
-HTTP URL（支持 HTTPS CONNECT）:
+HTTP URL（支持 HTTPS CONNECT，默认未加密）:
 http://a1b2c3d4e5f6g7h8:x9y8z7w6v5u4t3s2r1q0p9o8@203.0.113.10:41876
+
+# 启用 TLS 时，加密代理 URL 会优先出现在文件顶部：
+# https://a1b2c3d4e5f6g7h8:x9y8z7w6v5u4t3s2r1q0p9o8@proxy.example.com:8443
 ```
 
 ---
@@ -99,8 +127,9 @@ http://a1b2c3d4e5f6g7h8:x9y8z7w6v5u4t3s2r1q0p9o8@203.0.113.10:41876
 部署完成后记录任一 **连接 URL**：
 
 ```
-socks5://用户名:密码@IP:SOCKS5端口
-http://用户名:密码@IP:HTTP端口
+https://用户名:密码@域名:TLS端口  # 推荐：启用 TLS 时
+socks5://用户名:密码@IP:SOCKS5端口  # 默认明文
+http://用户名:密码@IP:HTTP端口  # 默认明文
 ```
 
 **必做**：在云厂商安全组中放行准备使用的 **TCP 端口**（脚本会尝试配置 iptables/ufw，但安全组必须手动放行）。
@@ -122,7 +151,7 @@ curl -x "http://用户名:密码@服务器IP:端口" https://httpbin.org/ip
 1. 登录 Sub2API 管理后台（默认 `http://你的Sub2API地址:8080`）
 2. 左侧菜单进入 **IP 管理**（路由 `/admin/proxies`）
 
-Sub2API 支持的协议：`http`、`https`、`socks5`、`socks5h`。
+Sub2API 支持的协议：`http`、`https`、`socks5`、`socks5h`。启用 TLS 后优先选 `https`。
 
 ### 第三步：导入代理
 
@@ -132,6 +161,7 @@ Sub2API 支持的协议：`http`、`https`、`socks5`、`socks5h`。
 2. 每行粘贴一条代理 URL：
 
 ```
+https://用户名:密码@代理域名:TLS端口
 socks5://用户名:密码@服务器IP:端口
 http://用户名:密码@服务器IP:端口
 ```
@@ -228,11 +258,11 @@ curl -fsSL https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main
 
 **HTTP 代理能访问 HTTPS 网站吗？**
 
-可以。tinyproxy 使用标准 `CONNECT` 隧道转发 HTTPS 流量，代理地址仍填写 `http://用户名:密码@IP:端口`。本项目没有提供客户端到代理服务器之间使用 TLS 的 `https://` 入口。
+可以。tinyproxy 使用标准 `CONNECT` 隧道转发 HTTPS 流量，代理地址仍填写 `http://用户名:密码@IP:端口`。开启 TLS 后，应改用 `https://用户名:密码@代理域名:TLS端口`，保护客户端到代理的链路。
 
 **重新运行安装脚本会怎样？**
 
-会重新生成端口、用户名、密码。需要在 Sub2API 里更新或重新导入，并重新绑定账号。
+默认保留端口、账号密码和 TLS 设置。只有传入 `--rotate-creds` 才会更换账号密码；更换后需在 Sub2API 更新连接信息。
 
 **Sub2API 和代理可以同一台机器吗？**
 
