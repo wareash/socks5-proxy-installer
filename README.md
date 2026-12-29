@@ -47,7 +47,7 @@ sudo bash install-socks5-proxy.sh \
 脚本验证域名、证书有效期及私钥匹配，安装 nginx 的 stream 模块，将 TLS 流量转到本机的 tinyproxy HTTP 端口；代理运行在独立的 `nginx-socks5-proxy.service`，不修改已有 nginx 站点与 stream 配置；包管理器安装 stream 模块时仍可能触发发行版的 nginx 重载。TLS 和原 HTTP 代理使用同一 Basic Auth 凭据。云安全组仅需放行 TLS 端口（如 TCP 8443，使用 IPv6 时也要放行 IPv6）；`--tls-only` 使 SOCKS5 和 HTTP 明文监听在 `127.0.0.1`，不再允许远端访问。旧的 UFW/iptables 放行规则不会自动删除，按实际规则人工清理即可。
 
 ```bash
-curl -x 'https://用户名:密码@proxy.example.com:8443' https://gemini.google.com/app
+curl -x https://proxy.example.com:8443 --proxy-user 用户名 https://gemini.google.com/app
 ```
 
 `--tls-only` 不会部署加密 SOCKS5；仅 HTTPS 代理入口可远程使用。不要将 `http://` 或 `socks5://` 明文端口用于跨境敏感域名；这些握手中的域名和认证信息可能被链路设备读取或干扰。Chrome `--proxy-server`、Docker daemon 等不支持 HTTPS 上游代理的客户端，可在客户端本机使用监听 `127.0.0.1` 的 HTTP→HTTPS 转发器，或通过 SSH `-D` 建立加密 SOCKS5 隧道；**不要直接改用公网明文端口**。
@@ -64,6 +64,7 @@ curl -x 'https://用户名:密码@proxy.example.com:8443' https://gemini.google.
 ## 安全建议
 
 - 生产环境优先在云安全组中限制允许访问的源 IP。默认 SOCKS5 和 HTTP Basic 认证在公网链路上是明文，建议启用 TLS 与 `--tls-only`。
+- 在共享主机上不要将代理密码写进 `curl -x` 命令行（可能出现在进程列表）；使用 `--proxy-user 用户名` 让 curl 提示输入密码。脚本自测通过标准输入传递密码。
 - 部署后妥善保存 `credentials.env` 和 `socks5-proxy-info.txt`。两者分别是 `640` 和 `600`，不要提交连接信息或真实凭据到 Git 仓库。
 - 使用 `curl | bash` 前建议先下载并审查脚本；凭据疑似泄露时用 `--rotate-creds` 轮换。
 - 若系统防火墙管理器在安装后执行全量清空规则（例如自定义 `nft flush ruleset`），出站隔离可能暂时失效。重启 `proxy-egress.service` 恢复规则；使用自定义防火墙管理器的 VPS 需将此规则纳入其持久化配置或避免全量清空。
@@ -141,10 +142,10 @@ http://用户名:密码@IP:HTTP端口  # 默认明文
 
 ```bash
 # SOCKS5
-curl -x "socks5://用户名:密码@服务器IP:端口" https://httpbin.org/ip
+curl -x "socks5://服务器IP:端口" --proxy-user 用户名 https://httpbin.org/ip
 
 # HTTP 代理转发 HTTPS 网站
-curl -x "http://用户名:密码@服务器IP:端口" https://httpbin.org/ip
+curl -x "http://服务器IP:端口" --proxy-user 用户名 https://httpbin.org/ip
 ```
 
 返回的 IP 应是代理服务器公网 IP。

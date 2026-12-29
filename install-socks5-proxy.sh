@@ -331,7 +331,7 @@ EOF
 
 open_listen_port() {
   local port="$1"
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+  if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
     ufw allow "${port}/tcp"
     log "已添加 ufw 规则: TCP ${port}"
   elif command -v iptables >/dev/null 2>&1; then
@@ -394,7 +394,7 @@ configure_firewall() {
   if [[ -n "${TLS_DOMAIN}" ]]; then
     open_listen_port "${TLS_PORT}"
     if ip -6 -o addr show scope global 2>/dev/null | grep -q 'inet6'; then
-      if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q "Status: active"; then
+      if ! command -v ufw >/dev/null 2>&1 || ! LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
         if command -v ip6tables >/dev/null 2>&1; then
           if ! ip6tables -C INPUT -p tcp --dport "${TLS_PORT}" -j ACCEPT 2>/dev/null; then
             ip6tables -A INPUT -p tcp --dport "${TLS_PORT}" -j ACCEPT
@@ -729,18 +729,13 @@ if [[ -n "${TLS_DOMAIN}${TLS_PORT}${TLS_CERT}${TLS_KEY}" ]]; then
   openssl x509 -in "${TLS_CERT}" -noout -checkend 0 >/dev/null \
     || err "TLS 证书已过期"
   cert_hash=$(openssl x509 -in "${TLS_CERT}" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256)
-  key_hash=$(openssl pkey -in "${TLS_KEY}" -pubout -outform DER | openssl dgst -sha256)
+  key_hash=$(openssl pkey -in "${TLS_KEY}" -passin pass: -pubout -outform DER 2>/dev/null | openssl dgst -sha256) \
+    || err "私钥不可读取或已加密（服务启动时无法交互解密）"
   [[ "${cert_hash}" == "${key_hash}" ]] || err "证书与私钥不匹配"
   [[ "${TLS_CERT}" =~ ^/[a-zA-Z0-9_./+-]+$ && "${TLS_KEY}" =~ ^/[a-zA-Z0-9_./+-]+$ ]] \
     || err "证书路径只能包含字母、数字、下划线、点、斜线、加号和横线"
 elif [[ "${TLS_ONLY}" == true ]]; then
   err "--tls-only 必须配合 TLS 参数使用"
-fi
-
-if systemctl is-active --quiet microsocks.service 2>/dev/null \
-   || systemctl is-active --quiet tinyproxy-http.service 2>/dev/null; then
-  warn "检测到已有代理服务，重新部署（默认保留端口和凭据）"
-  systemctl stop microsocks.service tinyproxy-http.service 2>/dev/null || true
 fi
 
 install_packages
@@ -752,6 +747,14 @@ if [[ ! -x "${MICROSOCKS_BIN}" ]]; then
   err "microsocks 安装失败"
 fi
 TINYPROXY_BIN=$(command -v tinyproxy)
+
+if [[ -n "${TLS_DOMAIN}" ]] \
+   && ss -tlnH | awk '{print $4}' | grep -q ":${TLS_PORT}$"; then
+  if ! systemctl is-active --quiet nginx-socks5-proxy.service 2>/dev/null \
+     || [[ "${TLS_PORT}" != "$(read_saved_value TLS_PORT 2>/dev/null || true)" ]]; then
+    err "TLS 端口 ${TLS_PORT} 已被其他服务占用，请更换 --tls-port"
+  fi
+fi
 
 if [[ -z "${SOCKS_PORT}" ]]; then
   SOCKS_PORT=$(pick_free_port "${TLS_PORT}")
@@ -773,6 +776,12 @@ else
   SOCKS_PASS=$(openssl rand -hex 12)
   log "生成随机账号密码 (SOCKS5 ${SOCKS_PORT}, HTTP ${HTTP_PORT})"
 fi
+if systemctl is-active --quiet microsocks.service 2>/dev/null \
+   || systemctl is-active --quiet tinyproxy-http.service 2>/dev/null; then
+  warn "检测到已有代理服务，重新部署（默认保留端口和凭据）"
+  systemctl stop microsocks.service tinyproxy-http.service 2>/dev/null || true
+fi
+
 umask 077
 write_units "${SOCKS_USER}" "${SOCKS_PASS}" "${HTTP_PORT}" "${BIND_IP}" "${TINYPROXY_BIN}"
 configure_firewall "${SOCKS_PORT}" "${HTTP_PORT}"
@@ -842,25 +851,36 @@ if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
   chown "${SUDO_USER}:${SUDO_USER}" "${INFO_FILE}" 2>/dev/null || true
 fi
 
+test_proxy() {
+  local proxy_url="$1"
+  local -a curl_args=()
+  if [[ -n "${2:-}" ]]; then
+    curl_args=(--resolve "$2")
+  fi
+  # Keep the password out of the curl process command line during self-tests.
+  printf 'proxy = "%s"\nproxy-user = "%s:%s"\nurl = "https://api.ipify.org"\nmax-time = 15\nsilent\nshow-error\nfail\n' \
+    "${proxy_url}" "${SOCKS_USER}" "${SOCKS_PASS}" | curl "${curl_args[@]}" --config - >/dev/null
+}
+
 log "测试 SOCKS5 代理连接..."
-if curl -s --max-time 15 -x "${SOCKS_URL}" https://api.ipify.org >/dev/null; then
+if test_proxy "socks5://${PLAIN_IP}:${SOCKS_PORT}"; then
   log "SOCKS5 代理测试通过"
 else
   warn "SOCKS5 代理测试未通过，请检查云安全组是否放行 TCP ${SOCKS_PORT}"
 fi
 
 log "测试 HTTP 代理连接（HTTPS CONNECT）..."
-if curl -s --max-time 15 -x "${HTTP_URL}" https://api.ipify.org >/dev/null; then
+if test_proxy "http://${PLAIN_IP}:${HTTP_PORT}"; then
   log "HTTP 代理测试通过"
 else
   warn "HTTP 代理测试未通过，请检查 TCP ${HTTP_PORT} 与代理服务"
 fi
 if [[ -n "${TLS_URL}" ]]; then
   log "测试 TLS 代理连接..."
-  if curl -fsS --max-time 15 -x "${TLS_URL}" https://api.ipify.org >/dev/null; then
+  if test_proxy "https://${TLS_DOMAIN}:${TLS_PORT}" "${TLS_DOMAIN}:${TLS_PORT}:127.0.0.1"; then
     log "TLS 代理测试通过"
   else
-    warn "TLS 代理测试未通过，请检查域名解析、证书和云安全组 TCP ${TLS_PORT}"
+    warn "TLS 代理本机测试未通过，请检查证书和服务；公网域名及安全组需另行验证"
   fi
 fi
 
