@@ -369,6 +369,7 @@ configure_firewall() {
     cat > /etc/systemd/system/proxy-egress.service <<EOF
 [Unit]
 Description=Restrict SOCKS5 and HTTP proxy egress to the public Internet
+After=nftables.service
 Before=microsocks.service tinyproxy-http.service
 
 [Service]
