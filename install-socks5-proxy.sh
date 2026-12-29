@@ -3,7 +3,7 @@
 # SOCKS5 + HTTP 代理一键部署脚本 (microsocks + tinyproxy)
 # 用法: sudo bash install-socks5-proxy.sh
 #
-# 兼容: Debian 10+, Ubuntu 18.04+
+# 已验证: Debian 12, Ubuntu 20.04/22.04/24.04（需要 IPv4）
 # 优先使用发行版签名包。没有 microsocks 包时从上游源码编译。
 # 不解除 apt hold，不使用 dpkg --force-depends，不下载未校验的预编译二进制。
 # 防火墙只追加代理自己的规则，不修改 FORWARD、NAT 或已有 OpenVPN 链。
@@ -27,14 +27,15 @@ CREDS_FILE="/etc/microsocks/credentials.env"
 TINYPROXY_CONFIG="/etc/microsocks/tinyproxy.conf"
 EGRESS_SCRIPT="/etc/iptables/add-proxy-egress.sh"
 NFT_CONFIG="/etc/microsocks/egress.nft"
-TLS_CONFIG="/etc/nginx/socks5-proxy-stream.conf"
-NGINX_CONFIG="/etc/nginx/nginx.conf"
+TLS_CONFIG="/etc/microsocks/nginx-stream.conf"
 INFO_FILE="${HOME}/socks5-proxy-info.txt"
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && -d "/home/${SUDO_USER}" ]]; then
   INFO_FILE="/home/${SUDO_USER}/socks5-proxy-info.txt"
 fi
 BUILD_DIR="/tmp/microsocks-build-$$"
 MICROSOCKS_REPO="https://github.com/rofl0r/microsocks.git"
+MICROSOCKS_REF="v1.0.5"
+MICROSOCKS_COMMIT="98421a21c4adc4c77c0cf3a5d650cc28ad3e0107"
 TINYPROXY_WAS_INSTALLED=false
 MICROSOCKS_BIN=""
 ROTATE_CREDS=false
@@ -185,8 +186,17 @@ install_packages() {
   fi
   apt_install tinyproxy
   if [[ -n "${TLS_DOMAIN}" ]]; then
+    local nginx_preexisting=false
+    if command -v nginx >/dev/null 2>&1; then
+      nginx_preexisting=true
+    fi
     apt_install nginx libnginx-mod-stream
-    [[ -f "${NGINX_CONFIG}" ]] || err "找不到 nginx 主配置"
+    [[ -f /etc/nginx/modules-enabled/50-mod-stream.conf ]] \
+      || err "找不到 nginx stream 模块配置"
+    if [[ "${nginx_preexisting}" == false ]]; then
+      # Package defaults would otherwise publish an unrelated HTTP site on port 80.
+      systemctl disable --now nginx.service >/dev/null 2>&1 || true
+    fi
   fi
   if ! command -v tinyproxy >/dev/null 2>&1; then
     err "tinyproxy 安装失败。请手动执行: apt-get install -y tinyproxy"
@@ -218,7 +228,9 @@ install_packages() {
 
   log "编译 microsocks..."
   rm -rf "${BUILD_DIR}"
-  git clone --depth 1 "${MICROSOCKS_REPO}" "${BUILD_DIR}"
+  git clone --depth 1 --branch "${MICROSOCKS_REF}" "${MICROSOCKS_REPO}" "${BUILD_DIR}"
+  [[ "$(git -C "${BUILD_DIR}" rev-parse HEAD)" == "${MICROSOCKS_COMMIT}" ]] \
+    || err "microsocks 源码版本校验失败，停止编译"
   make -C "${BUILD_DIR}"
   if [[ ! -x "${BUILD_DIR}/microsocks" ]]; then
     err "microsocks 编译失败"
@@ -231,6 +243,7 @@ install_packages() {
 write_egress_script() {
   local dns_ips="$1"
   local local_cidrs="$2"
+  local dns6_ips="$3"
   local ip cidr
 
   install -d -m 755 /etc/iptables
@@ -246,7 +259,6 @@ else
   iptables -F PROXY_EGRESS
 fi
 
-iptables -A PROXY_EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 EOF
 
   for ip in ${dns_ips}; do
@@ -277,7 +289,29 @@ EOF
   done
 
   cat >> "${EGRESS_SCRIPT}" <<'EOF'
+if ! ip6tables -nL PROXY_EGRESS >/dev/null 2>&1; then
+  ip6tables -N PROXY_EGRESS
+else
+  ip6tables -F PROXY_EGRESS
+fi
+EOF
+  for ip in ${dns6_ips}; do
+    [[ "${ip}" =~ ^[0-9a-fA-F:]+$ ]] || continue
+    cat >> "${EGRESS_SCRIPT}" <<EOF
+ip6tables -A PROXY_EGRESS -p udp -d ${ip} --dport 53 -j ACCEPT
+ip6tables -A PROXY_EGRESS -p tcp -d ${ip} --dport 53 -j ACCEPT
+EOF
+  done
+  for cidr in ::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8 2001:db8::/32 64:ff9b::/96; do
+    echo "ip6tables -A PROXY_EGRESS -d ${cidr} -j REJECT" >> "${EGRESS_SCRIPT}"
+  done
+  while read -r cidr; do
+    [[ "${cidr}" =~ ^[0-9a-fA-F:]+/[0-9]{1,3}$ ]] || continue
+    echo "ip6tables -A PROXY_EGRESS -d ${cidr} -j REJECT" >> "${EGRESS_SCRIPT}"
+  done < <({ ip -6 route show scope link 2>/dev/null | awk '{print $1}'; ip -6 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1] "/128"}'; } | sort -u)
+  cat >> "${EGRESS_SCRIPT}" <<'EOF'
 iptables -A PROXY_EGRESS -j ACCEPT
+ip6tables -A PROXY_EGRESS -j ACCEPT
 
 for user in microsocks tinyproxy; do
   if ! id "$user" >/dev/null 2>&1; then
@@ -286,6 +320,9 @@ for user in microsocks tinyproxy; do
   fi
   if ! iptables -C OUTPUT -m owner --uid-owner "$user" -j PROXY_EGRESS 2>/dev/null; then
     iptables -A OUTPUT -m owner --uid-owner "$user" -j PROXY_EGRESS
+  fi
+  if ! ip6tables -C OUTPUT -m owner --uid-owner "$user" -j PROXY_EGRESS 2>/dev/null; then
+    ip6tables -A OUTPUT -m owner --uid-owner "$user" -j PROXY_EGRESS
   fi
 done
 EOF
@@ -306,22 +343,26 @@ open_listen_port() {
       log "iptables INPUT 规则已存在: TCP ${port}"
     fi
   else
-    warn "未检测到 iptables/ufw，请在云安全组放行 TCP ${port}"
+    warn "未启用 UFW 且未找到 iptables，请检查 nftables INPUT 与云安全组 TCP ${port}"
   fi
 }
 
 write_nft_egress() {
-  local dns_ips="$1" local_cidrs="$2" ip cidr
+  local dns_ips="$1" local_cidrs="$2" dns6_ips="$3" ip cidr
   install -d -m 755 /etc/microsocks
   cat > "${NFT_CONFIG}" <<'EOF'
 add table inet proxy_egress
 add chain inet proxy_egress output { type filter hook output priority 0; policy accept; }
-add rule inet proxy_egress output meta skuid { "microsocks", "tinyproxy" } ct state established,related accept
 EOF
   for ip in ${dns_ips}; do
     valid_ipv4 "${ip}" || continue
     echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip daddr ${ip} udp dport 53 accept" >> "${NFT_CONFIG}"
     echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip daddr ${ip} tcp dport 53 accept" >> "${NFT_CONFIG}"
+  done
+  for ip in ${dns6_ips}; do
+    [[ "${ip}" =~ ^[0-9a-fA-F:]+$ ]] || continue
+    echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip6 daddr ${ip} udp dport 53 accept" >> "${NFT_CONFIG}"
+    echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip6 daddr ${ip} tcp dport 53 accept" >> "${NFT_CONFIG}"
   done
   for cidr in \
     0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
@@ -331,20 +372,20 @@ EOF
     valid_cidr "${cidr}" || continue
     echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip daddr ${cidr} reject" >> "${NFT_CONFIG}"
   done
-  for cidr in ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8 2001:db8::/32; do
+  for cidr in ::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8 2001:db8::/32 64:ff9b::/96; do
     echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip6 daddr ${cidr} reject" >> "${NFT_CONFIG}"
   done
   # IPv6 local network routes also need protection (e.g. a public on-link /64).
   while read -r cidr; do
     [[ "${cidr}" =~ ^[0-9a-fA-F:]+/[0-9]{1,3}$ ]] || continue
     echo "add rule inet proxy_egress output meta skuid { \"microsocks\", \"tinyproxy\" } ip6 daddr ${cidr} reject" >> "${NFT_CONFIG}"
-  done < <(ip -6 route show scope link 2>/dev/null | awk '{print $1}')
+  done < <({ ip -6 route show scope link 2>/dev/null | awk '{print $1}'; ip -6 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1] "/128"}'; } | sort -u)
   chmod 600 "${NFT_CONFIG}"
 }
 
 configure_firewall() {
   local socks_port="$1" http_port="$2"
-  local dns_ips local_cidrs
+  local dns_ips dns6_ips local_cidrs use_nft=false
 
   if [[ "${TLS_ONLY}" == false ]]; then
     open_listen_port "${socks_port}"
@@ -352,6 +393,18 @@ configure_firewall() {
   fi
   if [[ -n "${TLS_DOMAIN}" ]]; then
     open_listen_port "${TLS_PORT}"
+    if ip -6 -o addr show scope global 2>/dev/null | grep -q 'inet6'; then
+      if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q "Status: active"; then
+        if command -v ip6tables >/dev/null 2>&1; then
+          if ! ip6tables -C INPUT -p tcp --dport "${TLS_PORT}" -j ACCEPT 2>/dev/null; then
+            ip6tables -A INPUT -p tcp --dport "${TLS_PORT}" -j ACCEPT
+            log "已追加 ip6tables INPUT 规则: TCP ${TLS_PORT}（请自行持久化）"
+          fi
+        else
+          warn "IPv6 TLS 入口需在防火墙中手工放行 TCP ${TLS_PORT}"
+        fi
+      fi
+    fi
   fi
 
   if ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
@@ -362,10 +415,18 @@ configure_firewall() {
   if [[ -z "${dns_ips}" ]]; then
     dns_ips="8.8.8.8 8.8.4.4"
   fi
-  local_cidrs=$(ip -4 route show scope link 2>/dev/null | awk '{ print $1 }' | grep '/' || true)
+  dns6_ips=$(awk '/^nameserver / { print $2 }' /etc/resolv.conf 2>/dev/null | awk 'BEGIN{n=0} /^[0-9a-fA-F:]+$/ && /:/ && n<4 { print; n++ }')
+  local_cidrs=$({ ip -4 route show scope link 2>/dev/null | awk '{print $1}' | grep '/' || true; ip -4 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1] "/32"}'; } | sort -u)
 
   if command -v nft >/dev/null 2>&1; then
-    write_nft_egress "${dns_ips}" "${local_cidrs}"
+    write_nft_egress "${dns_ips}" "${local_cidrs}" "${dns6_ips}"
+    if nft -c -f "${NFT_CONFIG}"; then
+      use_nft=true
+    else
+      warn "nft 规则检查失败，尝试 iptables/ip6tables 回退"
+    fi
+  fi
+  if [[ "${use_nft}" == true ]]; then
     cat > /etc/systemd/system/proxy-egress.service <<EOF
 [Unit]
 Description=Restrict SOCKS5 and HTTP proxy egress to the public Internet
@@ -382,7 +443,9 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
   else
-    write_egress_script "${dns_ips}" "${local_cidrs}"
+    command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 \
+      || err "需要可用的 nft，或同时安装 iptables 和 ip6tables，才能阻断内网访问"
+    write_egress_script "${dns_ips}" "${local_cidrs}" "${dns6_ips}"
     cat > /etc/systemd/system/proxy-egress.service <<EOF
 [Unit]
 Description=Restrict SOCKS5 and HTTP proxy egress to the public Internet
@@ -397,14 +460,18 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
   fi
+  chmod 644 /etc/systemd/system/proxy-egress.service
   systemctl daemon-reload
   systemctl enable proxy-egress.service >/dev/null
   systemctl restart proxy-egress.service
-  if command -v nft >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1; then
-    # Drop only this installer's legacy OUTPUT jump, not other firewall chains.
-    for user in microsocks tinyproxy; do
-      while iptables -C OUTPUT -m owner --uid-owner "${user}" -j PROXY_EGRESS 2>/dev/null; do
-        iptables -D OUTPUT -m owner --uid-owner "${user}" -j PROXY_EGRESS
+  if [[ "${use_nft}" == true ]]; then
+    # Drop only this installer's legacy OUTPUT jumps, not other firewall chains.
+    for binary in iptables ip6tables; do
+      command -v "${binary}" >/dev/null 2>&1 || continue
+      for user in microsocks tinyproxy; do
+        while "${binary}" -C OUTPUT -m owner --uid-owner "${user}" -j PROXY_EGRESS 2>/dev/null; do
+          "${binary}" -D OUTPUT -m owner --uid-owner "${user}" -j PROXY_EGRESS
+        done
       done
     done
   fi
@@ -492,7 +559,7 @@ WantedBy=multi-user.target
 EOF
 
   local bind_line=""
-  if valid_ipv4 "${bind_ip}" && [[ "${TLS_ONLY}" == false ]]; then
+  if valid_ipv4 "${bind_ip}"; then
     bind_line="Bind ${bind_ip}"
   fi
   cat > "${TINYPROXY_CONFIG}" <<EOF
@@ -507,6 +574,15 @@ MaxClients ${MAX_CLIENTS}
 BasicAuth ${socks_user} ${socks_pass}
 DisableViaHeader Yes
 EOF
+  local tinyproxy_version
+  tinyproxy_version=$("${tinyproxy_bin}" -v | awk 'NR == 1 {print $2}')
+  if dpkg --compare-versions "${tinyproxy_version}" lt 1.11; then
+    cat >> "${TINYPROXY_CONFIG}" <<'EOF'
+StartServers 2
+MinSpareServers 1
+MaxSpareServers 4
+EOF
+  fi
   for port in "${CONNECT_PORT_LIST[@]}"; do
     echo "ConnectPort $((10#${port}))" >> "${TINYPROXY_CONFIG}"
   done
@@ -551,18 +627,23 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 EOF
+  chmod 644 /etc/systemd/system/microsocks.service /etc/systemd/system/tinyproxy-http.service
 }
 
 configure_tls() {
   [[ -n "${TLS_DOMAIN}" ]] || return 0
-  # Debian/Ubuntu load libnginx-mod-stream from modules-enabled at the top level.
-  if ! grep -Fxq "include ${TLS_CONFIG};" "${NGINX_CONFIG}"; then
-    printf '\ninclude %s;\n' "${TLS_CONFIG}" >> "${NGINX_CONFIG}"
+  local ipv6_listen=""
+  if ip -6 -o addr show scope global 2>/dev/null | grep -q 'inet6'; then
+    ipv6_listen="listen [::]:${TLS_PORT} ssl ipv6only=on;"
   fi
   cat > "${TLS_CONFIG}" <<EOF
+include /etc/nginx/modules-enabled/*.conf;
+pid /run/nginx-socks5-proxy.pid;
+events { worker_connections 1024; }
 stream {
     server {
         listen ${TLS_PORT} ssl;
+        ${ipv6_listen}
         ssl_certificate ${TLS_CERT};
         ssl_certificate_key ${TLS_KEY};
         ssl_protocols TLSv1.2 TLSv1.3;
@@ -572,14 +653,31 @@ stream {
     }
 }
 EOF
-  nginx -t || err "nginx 配置检查失败；未重启 nginx，请修复配置后重跑"
-  systemctl enable nginx.service >/dev/null
-  if systemctl is-active --quiet nginx.service; then
-    systemctl reload nginx.service
-  else
-    systemctl start nginx.service
-  fi
-  systemctl is-active --quiet nginx.service || err "nginx TLS 代理启动失败"
+  chmod 600 "${TLS_CONFIG}"
+  nginx -t -c "${TLS_CONFIG}" || err "nginx TLS 配置检查失败；未启动 TLS 入口"
+  cat > /etc/systemd/system/nginx-socks5-proxy.service <<EOF
+[Unit]
+Description=TLS frontend for authenticated HTTP proxy
+After=network-online.target tinyproxy-http.service
+Wants=network-online.target
+Requires=tinyproxy-http.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/nginx -c ${TLS_CONFIG} -g 'daemon off;'
+ExecReload=/usr/sbin/nginx -c ${TLS_CONFIG} -s reload
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/nginx-socks5-proxy.service
+  systemctl daemon-reload
+  systemctl enable nginx-socks5-proxy.service >/dev/null
+  systemctl restart nginx-socks5-proxy.service
+  systemctl is-active --quiet nginx-socks5-proxy.service || err "nginx TLS 代理启动失败"
 }
 
 read_saved_value() {
@@ -675,9 +773,9 @@ else
   SOCKS_PASS=$(openssl rand -hex 12)
   log "生成随机账号密码 (SOCKS5 ${SOCKS_PORT}, HTTP ${HTTP_PORT})"
 fi
+umask 077
 write_units "${SOCKS_USER}" "${SOCKS_PASS}" "${HTTP_PORT}" "${BIND_IP}" "${TINYPROXY_BIN}"
 configure_firewall "${SOCKS_PORT}" "${HTTP_PORT}"
-configure_tls
 
 log "启动 SOCKS5 与 HTTP 代理服务..."
 systemctl daemon-reload
@@ -693,6 +791,7 @@ if ! systemctl is-active --quiet tinyproxy-http.service; then
   systemctl status tinyproxy-http.service --no-pager || true
   err "tinyproxy HTTP 服务启动失败"
 fi
+configure_tls
 
 PUBLIC_IP=$(get_public_ip)
 PLAIN_IP="${PUBLIC_IP}"
@@ -730,7 +829,7 @@ ${HTTP_URL}
 服务管理:
   sudo systemctl status microsocks
   sudo systemctl status tinyproxy-http
-  sudo systemctl status nginx
+  sudo systemctl status nginx-socks5-proxy
   sudo systemctl restart microsocks
   sudo systemctl restart tinyproxy-http
   sudo systemctl stop microsocks

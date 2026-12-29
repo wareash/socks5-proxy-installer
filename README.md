@@ -8,13 +8,13 @@
 
 ## 功能
 
-- 自动安装 tinyproxy；优先安装发行版 microsocks，没有软件包时从上游源码编译
+- 自动安装 tinyproxy；优先安装发行版 microsocks，没有软件包时从上游固定提交编译
 - 同时部署 SOCKS5 与带 Basic Auth 的 HTTP 代理
 - 首次安装随机生成端口和共用账号密码；重跑默认保留，`--rotate-creds` 才轮换密码
 - 配置独立的 systemd 服务，以非 root 用户开机自启
 - 可选 TLS 加密入口及 `--tls-only` 本机明文监听；支持指定 CONNECT 端口
 - tinyproxy 默认 MaxClients 300，服务文件描述符上限 65536
-- 活跃 UFW 优先放行入口；出站隔离优先 nftables，否则回退 iptables，不修改 FORWARD、NAT 或已有 OpenVPN 链
+- 活跃 UFW 优先放行入口；出站隔离优先 nftables，否则回退 iptables + ip6tables，不修改 FORWARD、NAT 或已有 OpenVPN 链
 - 部署完成后输出连接信息并保存到仅所有者可读的本地文件
 
 ## 快速安装
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/wareash/socks5-proxy-installer/main
 
 ## 启用 TLS 加密代理
 
-准备解析到服务器公网 IP 的域名及**已签发的有效证书**（fullchain 和私钥）。脚本不会自动签证书；证书续期由你的现有 ACME 工具负责。证书续期后重载 nginx：`sudo systemctl reload nginx`。首次安装或升级现有节点均可运行：
+准备解析到服务器公网 IP 的域名及**已签发的有效证书**（fullchain 和私钥）。脚本不会自动签证书；证书续期由你的现有 ACME 工具负责。证书续期后重载独立的代理实例：`sudo systemctl reload nginx-socks5-proxy`。首次安装或升级现有节点均可运行：
 
 ```bash
 sudo bash install-socks5-proxy.sh \
@@ -44,7 +44,7 @@ sudo bash install-socks5-proxy.sh \
   --tls-only
 ```
 
-脚本验证域名、证书有效期及私钥匹配，安装 nginx 的 stream 模块，将 TLS 流量转到本机的 tinyproxy HTTP 端口；nginx 会加入独立的顶层 stream 配置，已有其他 nginx 站点配置不会被覆盖。TLS 和原 HTTP 代理使用同一 Basic Auth 凭据。云安全组仅需放行 TLS 端口（如 TCP 8443）；`--tls-only` 使 SOCKS5 和 HTTP 明文监听在 `127.0.0.1`，不再允许远端访问。旧的 UFW/iptables 放行规则不会自动删除，按实际规则人工清理即可。
+脚本验证域名、证书有效期及私钥匹配，安装 nginx 的 stream 模块，将 TLS 流量转到本机的 tinyproxy HTTP 端口；代理运行在独立的 `nginx-socks5-proxy.service`，不修改已有 nginx 站点与 stream 配置；包管理器安装 stream 模块时仍可能触发发行版的 nginx 重载。TLS 和原 HTTP 代理使用同一 Basic Auth 凭据。云安全组仅需放行 TLS 端口（如 TCP 8443，使用 IPv6 时也要放行 IPv6）；`--tls-only` 使 SOCKS5 和 HTTP 明文监听在 `127.0.0.1`，不再允许远端访问。旧的 UFW/iptables 放行规则不会自动删除，按实际规则人工清理即可。
 
 ```bash
 curl -x 'https://用户名:密码@proxy.example.com:8443' https://gemini.google.com/app
@@ -56,8 +56,9 @@ curl -x 'https://用户名:密码@proxy.example.com:8443' https://gemini.google.
 
 ## 要求
 
-- Debian / Ubuntu 系统
-- root 权限
+- Debian / Ubuntu 系统（已在 Debian 12、Ubuntu 20.04/22.04/24.04 容器检查配置；Ubuntu 20.04 的 tinyproxy 1.10 使用旧版 prefork 参数；Debian 11 等旧系统若软件源返回 404，需先修复软件源或升级 OS）
+- IPv4 接入与出站；有公网 IPv6 时 TLS 同时监听 IPv6，但不支持仅有 IPv6 的 VPS
+- root 权限及配置防火墙所需的 `CAP_NET_ADMIN`；受限的 OpenVZ/LXC 容器可能缺少该权限，脚本会失败而不是不设出站隔离
 - 云服务器需在安全组中放行使用的 TCP 端口：默认 SOCKS5/HTTP 两个端口，TLS-only 模式仅 TLS 端口
 
 ## 安全建议
@@ -65,15 +66,17 @@ curl -x 'https://用户名:密码@proxy.example.com:8443' https://gemini.google.
 - 生产环境优先在云安全组中限制允许访问的源 IP。默认 SOCKS5 和 HTTP Basic 认证在公网链路上是明文，建议启用 TLS 与 `--tls-only`。
 - 部署后妥善保存 `credentials.env` 和 `socks5-proxy-info.txt`。两者分别是 `640` 和 `600`，不要提交连接信息或真实凭据到 Git 仓库。
 - 使用 `curl | bash` 前建议先下载并审查脚本；凭据疑似泄露时用 `--rotate-creds` 轮换。
-- 脚本不会解除 apt hold，不会使用 `dpkg --force-depends`，也不会下载没有校验和的预编译二进制。
-- 出站隔离只匹配 `microsocks` 和 `tinyproxy` 用户，阻止代理访问内网、回环和本机所在网段。已建立连接的回包会放行；如果没有 nft/iptables，脚本会停止安装而不是放行代理出站。OpenVPN 的 FORWARD、NAT 规则不会被修改。
+- 若系统防火墙管理器在安装后执行全量清空规则（例如自定义 `nft flush ruleset`），出站隔离可能暂时失效。重启 `proxy-egress.service` 恢复规则；使用自定义防火墙管理器的 VPS 需将此规则纳入其持久化配置或避免全量清空。
+- 若 nginx 为本脚本新安装，将停用包自带的默认 HTTP 服务，避免无关的 80 端口暴露；已有 nginx 服务不受影响。TLS 证书续期后需重载 `nginx-socks5-proxy`。公网明文端口的既有云安全组/UFW 规则需自行清理。
+- 脚本不会解除 apt hold，不会使用 `dpkg --force-depends`，也不会下载没有校验和的预编译二进制；源码回退固定到 microsocks v1.0.5 的指定提交。
+- 出站隔离只匹配 `microsocks` 和 `tinyproxy` 用户，阻止代理访问内网、回环和本机地址（含 IPv6）；如果没有 nft 或 iptables + ip6tables，脚本会停止安装而不是放行代理出站。OpenVPN 的 FORWARD、NAT 规则不会被修改。
 
 ## 服务管理
 
 ```bash
 sudo systemctl status microsocks
 sudo systemctl status tinyproxy-http
-sudo systemctl status nginx  # 启用 TLS 时
+sudo systemctl status nginx-socks5-proxy  # 启用 TLS 时
 sudo systemctl restart microsocks
 sudo systemctl restart tinyproxy-http
 sudo systemctl stop microsocks
